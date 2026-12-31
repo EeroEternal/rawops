@@ -14,10 +14,10 @@ extern "C" {
 int32_t rawops_910c_abi_version(void);
 
 // Auto-dispatched RAW 4-stage ping-pong BF16 GEMM on Ascend 910C (Ascend910_9392).
-// Computes row-major C[M, N] = A[M, K] @ B[N, K]^T (trans_b=1, out_f32=0, FP32 acc).
+// Computes row-major C[M, N] = A[M, K] @ B[N, K]^T (trans_b!=0) or A[M, K] @ B[K, N] (trans_b==0).
 //
 // Requirements: M > 0, N > 0, K > 0, (N % 16 == 0), (K % 16 == 0), K <= 65535,
-//               trans_b != 0, out_f32 == 0.
+//               (trans_b != 0 || N <= 65535), out_f32 == 0.
 // Returns 0 on launch success, -1 if arguments are unsupported (caller may fall back).
 int32_t rawops_910c_bf16_gemm(
     const void* a,

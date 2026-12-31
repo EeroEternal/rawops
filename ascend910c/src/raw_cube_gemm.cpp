@@ -5,8 +5,10 @@
 //   Stage 3 (CUBE M) : Mmad                 (L0A x L0B -> L0C FP32)
 //   Stage 4 (FIXPIPE): Fixpipe CFG_ROW_MAJOR + F322BF16 (L0C -> GM) with optional 2-deep L0C
 //
-// Computes row-major C[M, N] = A[M, K] @ B[N, K]^T (BF16 in/out, FP32 acc).
-// Assumes N and K are multiples of 16 (standard LLM hidden dimensions).
+// Supports BOTH weight layouts:
+//   TRANS_B = true  : B stored row-major [N, K] -> C = A @ B^T
+//   TRANS_B = false : B stored row-major [K, N] -> C = A @ B
+// Assumes N and K are multiples of 16.
 
 #define ASCENDC_CUBE_ONLY
 #include "kernel_operator.h"
@@ -31,12 +33,13 @@ __aicore__ inline void raw_swizzle_tile(
     nt = in_group / gm;
 }
 
-template <int32_t BM, int32_t BN, int32_t BK_L1>
+template <int32_t BM, int32_t BN, int32_t BK_L1, bool TRANS_B>
 __aicore__ inline void raw_enqueue_l1_k(
     AscendC::TQue<AscendC::QuePosition::A1, 2>& inQA1,
     AscendC::TQue<AscendC::QuePosition::B1, 2>& inQB1,
     const AscendC::GlobalTensor<bfloat16_t>& aG,
     const AscendC::GlobalTensor<bfloat16_t>& bG,
+    int32_t N,
     int32_t K,
     int32_t m0,
     int32_t cur_m,
@@ -63,14 +66,24 @@ __aicore__ inline void raw_enqueue_l1_k(
     auto bL1 = inQB1.AllocTensor<bfloat16_t>();
     AscendC::Nd2NzParams pB;
     pB.ndNum = 1;
-    pB.nValue = static_cast<uint16_t>(cur_n);
-    pB.dValue = static_cast<uint16_t>(cur_k);
     pB.srcNdMatrixStride = 0;
-    pB.srcDValue = static_cast<uint16_t>(K);
-    pB.dstNzC0Stride = static_cast<uint16_t>(BN);
     pB.dstNzNStride = 1;
     pB.dstNzMatrixStride = 0;
-    AscendC::DataCopy(bL1, bG[static_cast<int64_t>(n0) * K + k0], pB);
+    if constexpr (TRANS_B) {
+        // B is [N, K] row-major -> load [cur_n, cur_k] into L1 NZ (height BN)
+        pB.nValue = static_cast<uint16_t>(cur_n);
+        pB.dValue = static_cast<uint16_t>(cur_k);
+        pB.srcDValue = static_cast<uint16_t>(K);
+        pB.dstNzC0Stride = static_cast<uint16_t>(BN);
+        AscendC::DataCopy(bL1, bG[static_cast<int64_t>(n0) * K + k0], pB);
+    } else {
+        // B is [K, N] row-major -> load [cur_k, cur_n] into L1 NZ (height BK_L1)
+        pB.nValue = static_cast<uint16_t>(cur_k);
+        pB.dValue = static_cast<uint16_t>(cur_n);
+        pB.srcDValue = static_cast<uint16_t>(N);
+        pB.dstNzC0Stride = static_cast<uint16_t>(BK_L1);
+        AscendC::DataCopy(bL1, bG[static_cast<int64_t>(k0) * N + n0], pB);
+    }
     inQB1.EnQue(bL1);
 }
 
@@ -99,7 +112,7 @@ __aicore__ inline void raw_drain_fixpipe(
     outQCO1.FreeTensor(l0cOut);
 }
 
-template <int32_t BM, int32_t BN, int32_t BK_L1, int32_t BK_L0, int32_t L0C_DEPTH, int32_t GROUP_M>
+template <int32_t BM, int32_t BN, int32_t BK_L1, int32_t BK_L0, int32_t L0C_DEPTH, int32_t GROUP_M, bool TRANS_B>
 __aicore__ inline void run_raw_cube_gemm(
     GM_ADDR a_gm,
     GM_ADDR b_gm,
@@ -112,6 +125,7 @@ __aicore__ inline void run_raw_cube_gemm(
     static_assert(BK_L1 % BK_L0 == 0 && BK_L0 % 16 == 0);
     constexpr int32_t BM_BLKS = BM / 16;
     constexpr int32_t BN_BLKS = BN / 16;
+    constexpr int32_t KL1_BLKS = BK_L1 / 16;
     constexpr int32_t KL0_BLKS = BK_L0 / 16;
 
     int32_t bid = static_cast<int32_t>(AscendC::GetBlockIdx());
@@ -140,19 +154,22 @@ __aicore__ inline void run_raw_cube_gemm(
     pipe.InitBuffer(inQB2, 2, BN * BK_L0 * sizeof(bfloat16_t));
     pipe.InitBuffer(outQCO1, L0C_DEPTH, BM * BN * sizeof(float));
 
-    // Pre-configure LoadData2D params (constant across all tiles)
     AscendC::LoadData2DParams ldpA;
     ldpA.repeatTimes = static_cast<uint8_t>(KL0_BLKS);
     ldpA.srcStride = static_cast<uint16_t>(BM_BLKS);
     ldpA.dstGap = 0;
     ldpA.ifTranspose = false;
 
-    // B is stored row-major [N, K], so B^T's N-blocks for a given K-block are contiguous in L1 NZ!
     AscendC::LoadData2DParams ldpB;
     ldpB.repeatTimes = static_cast<uint8_t>(BN_BLKS);
-    ldpB.srcStride = 1;
     ldpB.dstGap = 0;
-    ldpB.ifTranspose = false;
+    if constexpr (TRANS_B) {
+        ldpB.srcStride = 1;
+        ldpB.ifTranspose = false;
+    } else {
+        ldpB.srcStride = static_cast<uint16_t>(KL1_BLKS);
+        ldpB.ifTranspose = true;
+    }
 
     int32_t k_tiles = (K + BK_L1 - 1) / BK_L1;
 
@@ -164,10 +181,9 @@ __aicore__ inline void run_raw_cube_gemm(
         int32_t n0 = first_nt * BN;
         int32_t cur_m = (M - m0 > BM) ? BM : (M - m0);
         int32_t cur_n = (N - n0 > BN) ? BN : (N - n0);
-        raw_enqueue_l1_k<BM, BN, BK_L1>(inQA1, inQB1, aG, bG, K, m0, cur_m, n0, cur_n, 0);
+        raw_enqueue_l1_k<BM, BN, BK_L1, TRANS_B>(inQA1, inQB1, aG, bG, N, K, m0, cur_m, n0, cur_n, 0);
     }
 
-    // Track previous tile's L0C for overlapped Fixpipe when L0C_DEPTH == 2
     bool has_pending_fix = false;
     int32_t pend_m0 = 0, pend_n0 = 0, pend_m = 0, pend_n = 0;
 
@@ -191,20 +207,17 @@ __aicore__ inline void run_raw_cube_gemm(
             next_cur_n = (N - next_n0 > BN) ? BN : (N - next_n0);
         }
 
-        // Allocate L0C for this tile (overlaps with previous tile's Fixpipe when L0C_DEPTH == 2!)
         auto l0c = outQCO1.template AllocTensor<float>();
         bool first_k = true;
 
         for (int32_t kt = 0; kt < k_tiles; ++kt) {
-            // Overlap MTE2 prefetch of next K-tile (or next output tile's K=0!) with current K compute
             if (kt + 1 < k_tiles) {
-                raw_enqueue_l1_k<BM, BN, BK_L1>(inQA1, inQB1, aG, bG, K, m0, cur_m, n0, cur_n, kt + 1);
+                raw_enqueue_l1_k<BM, BN, BK_L1, TRANS_B>(inQA1, inQB1, aG, bG, N, K, m0, cur_m, n0, cur_n, kt + 1);
             } else if (has_next_tile) {
-                raw_enqueue_l1_k<BM, BN, BK_L1>(
-                    inQA1, inQB1, aG, bG, K, next_m0, next_cur_m, next_n0, next_cur_n, 0);
+                raw_enqueue_l1_k<BM, BN, BK_L1, TRANS_B>(
+                    inQA1, inQB1, aG, bG, N, K, next_m0, next_cur_m, next_n0, next_cur_n, 0);
             }
 
-            // Drain previous tile's Fixpipe after issuing MTE2 so MTE2 + M + FIX all overlap
             if constexpr (L0C_DEPTH == 2) {
                 if (kt == 0 && has_pending_fix) {
                     raw_drain_fixpipe<BM, L0C_DEPTH>(outQCO1, cG, N, pend_m0, pend_n0, pend_m, pend_n);
@@ -234,10 +247,17 @@ __aicore__ inline void run_raw_cube_gemm(
                     auto l0b = inQB2.AllocTensor<bfloat16_t>();
                     #pragma unroll
                     for (int32_t rk = 0; rk < KL0_BLKS; ++rk) {
-                        AscendC::LoadData(
-                            l0b[rk * BN_BLKS * 256],
-                            bL1[(c0_blk + rk) * BN_BLKS * 256],
-                            ldpB);
+                        if constexpr (TRANS_B) {
+                            AscendC::LoadData(
+                                l0b[rk * BN_BLKS * 256],
+                                bL1[(c0_blk + rk) * BN_BLKS * 256],
+                                ldpB);
+                        } else {
+                            AscendC::LoadData(
+                                l0b[rk * BN_BLKS * 256],
+                                bL1[(c0_blk + rk) * 256],
+                                ldpB);
+                        }
                     }
                     inQB2.EnQue(l0b);
 
@@ -277,10 +297,17 @@ __aicore__ inline void run_raw_cube_gemm(
 
                     auto l0b = inQB2.AllocTensor<bfloat16_t>();
                     for (int32_t rk = 0; rk < sub_k_blks; ++rk) {
-                        AscendC::LoadData(
-                            l0b[rk * BN_BLKS * 256],
-                            bL1[(c0_blk + rk) * BN_BLKS * 256],
-                            ldpB);
+                        if constexpr (TRANS_B) {
+                            AscendC::LoadData(
+                                l0b[rk * BN_BLKS * 256],
+                                bL1[(c0_blk + rk) * BN_BLKS * 256],
+                                ldpB);
+                        } else {
+                            AscendC::LoadData(
+                                l0b[rk * BN_BLKS * 256],
+                                bL1[(c0_blk + rk) * 256],
+                                ldpB);
+                        }
                     }
                     inQB2.EnQue(l0b);
 
@@ -327,47 +354,76 @@ __aicore__ inline void run_raw_cube_gemm(
 
 }  // namespace
 
-// Raw 1a: Decode M<=16: 16x96, BK_L1=512 (96KB HBM bursts!), BK_L0=128, 2-deep L1/L0A/L0B/L0C
+// --- trans_b = 1 (B stored row-major [N, K]) ---
 extern "C" __global__ __aicore__ void raw_910c_cube_16x96_k512(
     GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
     if (M <= 0 || N <= 0 || K <= 0) return;
-    run_raw_cube_gemm<16, 96, 512, 128, 2, 4>(a_gm, b_gm, c_gm, M, N, K);
+    run_raw_cube_gemm<16, 96, 512, 128, 2, 4, true>(a_gm, b_gm, c_gm, M, N, K);
 }
 
-// Raw 1b: Decode M<=48: 48x96, BK_L1=512 (96KB HBM bursts!), BK_L0=128, 2-deep L1/L0A/L0B/L0C
 extern "C" __global__ __aicore__ void raw_910c_cube_48x96_k512(
     GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
     if (M <= 0 || N <= 0 || K <= 0) return;
-    run_raw_cube_gemm<48, 96, 512, 128, 2, 4>(a_gm, b_gm, c_gm, M, N, K);
+    run_raw_cube_gemm<48, 96, 512, 128, 2, 4, true>(a_gm, b_gm, c_gm, M, N, K);
 }
 
-// Raw 2: Prefill 128x128, BK_L1=256, BK_L0=64, 2-deep L1/L0A/L0B + 2-deep L0C (Fixpipe/Mmad overlap!)
 extern "C" __global__ __aicore__ void raw_910c_cube_128x128_k256(
     GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
     if (M <= 0 || N <= 0 || K <= 0) return;
-    run_raw_cube_gemm<128, 128, 256, 64, 2, 8>(a_gm, b_gm, c_gm, M, N, K);
+    run_raw_cube_gemm<128, 128, 256, 64, 2, 8, true>(a_gm, b_gm, c_gm, M, N, K);
 }
 
-// Raw 3: Prefill 128x256 (full 128KB L0C), BK_L1=256, BK_L0=64, 2-deep L1 (384KB) + GROUP_M=8 L2 swizzle
 extern "C" __global__ __aicore__ void raw_910c_cube_128x256_k256(
     GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
     if (M <= 0 || N <= 0 || K <= 0) return;
-    run_raw_cube_gemm<128, 256, 256, 64, 1, 8>(a_gm, b_gm, c_gm, M, N, K);
+    run_raw_cube_gemm<128, 256, 256, 64, 1, 8, true>(a_gm, b_gm, c_gm, M, N, K);
 }
 
-// Raw 4: Prefill 256x128 (full 128KB L0C), BK_L1=256, BK_L0=64, 2-deep L1 (384KB) + GROUP_M=4 L2 swizzle
 extern "C" __global__ __aicore__ void raw_910c_cube_256x128_k256(
     GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
     if (M <= 0 || N <= 0 || K <= 0) return;
-    run_raw_cube_gemm<256, 128, 256, 64, 1, 4>(a_gm, b_gm, c_gm, M, N, K);
+    run_raw_cube_gemm<256, 128, 256, 64, 1, 4, true>(a_gm, b_gm, c_gm, M, N, K);
+}
+
+// --- trans_b = 0 (B stored row-major [K, N]) ---
+extern "C" __global__ __aicore__ void raw_910c_cube_16x96_k512_nt(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_gemm<16, 96, 512, 128, 2, 4, false>(a_gm, b_gm, c_gm, M, N, K);
+}
+
+extern "C" __global__ __aicore__ void raw_910c_cube_48x96_k512_nt(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_gemm<48, 96, 512, 128, 2, 4, false>(a_gm, b_gm, c_gm, M, N, K);
+}
+
+extern "C" __global__ __aicore__ void raw_910c_cube_128x128_k256_nt(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_gemm<128, 128, 256, 64, 2, 8, false>(a_gm, b_gm, c_gm, M, N, K);
+}
+
+extern "C" __global__ __aicore__ void raw_910c_cube_128x256_k256_nt(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_gemm<128, 256, 256, 64, 1, 8, false>(a_gm, b_gm, c_gm, M, N, K);
 }
