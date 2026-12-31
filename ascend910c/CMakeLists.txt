@@ -56,10 +56,12 @@ target_include_directories(rawops_910c_static
 target_link_libraries(rawops_910c_static PUBLIC rawops_910c_kernels)
 target_compile_options(rawops_910c_static PRIVATE -O3 -fPIC)
 
-# Standalone C-ABI shared library (for dlopen / ctypes loading)
-add_library(rawops_910c SHARED
-    src/rawops_910c_api.cpp
-)
+# Standalone C-ABI shared library (for dlopen / ctypes loading; EXCLUDE_FROM_ALL when embedded)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    add_library(rawops_910c SHARED src/rawops_910c_api.cpp)
+else()
+    add_library(rawops_910c SHARED EXCLUDE_FROM_ALL src/rawops_910c_api.cpp)
+endif()
 target_include_directories(rawops_910c
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/../include
