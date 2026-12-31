@@ -33,7 +33,7 @@ __aicore__ inline void raw_swizzle_tile(
     nt = in_group / gm;
 }
 
-template <int32_t BM, int32_t BN, int32_t BK_L1, bool TRANS_B>
+template <int32_t BM, int32_t BN, int32_t BK_L1, bool TRANS_B, bool B_IS_NZ>
 __aicore__ inline void raw_enqueue_l1_k(
     AscendC::TQue<AscendC::QuePosition::A1, 2>& inQA1,
     AscendC::TQue<AscendC::QuePosition::B1, 2>& inQB1,
@@ -64,25 +64,53 @@ __aicore__ inline void raw_enqueue_l1_k(
     inQA1.EnQue(aL1);
 
     auto bL1 = inQB1.AllocTensor<bfloat16_t>();
-    AscendC::Nd2NzParams pB;
-    pB.ndNum = 1;
-    pB.srcNdMatrixStride = 0;
-    pB.dstNzNStride = 1;
-    pB.dstNzMatrixStride = 0;
-    if constexpr (TRANS_B) {
-        // B is [N, K] row-major -> load [cur_n, cur_k] into L1 NZ (height BN)
-        pB.nValue = static_cast<uint16_t>(cur_n);
-        pB.dValue = static_cast<uint16_t>(cur_k);
-        pB.srcDValue = static_cast<uint16_t>(K);
-        pB.dstNzC0Stride = static_cast<uint16_t>(BN);
-        AscendC::DataCopy(bL1, bG[static_cast<int64_t>(n0) * K + k0], pB);
+    if constexpr (B_IS_NZ) {
+        // Direct GM FRACTAL_NZ -> L1 FRACTAL_NZ burst copy (zero ND2NZ conversion!)
+        int32_t n_blks = N >> 4;
+        int32_t k_blks = K >> 4;
+        int32_t n0_blk = n0 >> 4;
+        int32_t k0_blk = k0 >> 4;
+        int32_t cur_n_blks = cur_n >> 4;
+        int32_t cur_k_blks = cur_k >> 4;
+        AscendC::DataCopyParams cp;
+        if constexpr (TRANS_B) {
+            // Logical [N, K] in FRACTAL_NZ -> physical [K/16, N/16, 16, 16]
+            constexpr int32_t BN_BLKS = BN >> 4;
+            cp.blockCount = static_cast<uint16_t>(cur_k_blks);
+            cp.blockLen = static_cast<uint16_t>(cur_n_blks * 16);
+            cp.srcStride = static_cast<uint16_t>((n_blks - cur_n_blks) * 16);
+            cp.dstStride = static_cast<uint16_t>((BN_BLKS - cur_n_blks) * 16);
+            int64_t gm_off = (static_cast<int64_t>(k0_blk) * n_blks + n0_blk) * 256;
+            AscendC::DataCopy(bL1, bG[gm_off], cp);
+        } else {
+            // Logical [K, N] in FRACTAL_NZ -> physical [N/16, K/16, 16, 16]
+            constexpr int32_t KL1_BLKS = BK_L1 >> 4;
+            cp.blockCount = static_cast<uint16_t>(cur_n_blks);
+            cp.blockLen = static_cast<uint16_t>(cur_k_blks * 16);
+            cp.srcStride = static_cast<uint16_t>((k_blks - cur_k_blks) * 16);
+            cp.dstStride = static_cast<uint16_t>((KL1_BLKS - cur_k_blks) * 16);
+            int64_t gm_off = (static_cast<int64_t>(n0_blk) * k_blks + k0_blk) * 256;
+            AscendC::DataCopy(bL1, bG[gm_off], cp);
+        }
     } else {
-        // B is [K, N] row-major -> load [cur_k, cur_n] into L1 NZ (height BK_L1)
-        pB.nValue = static_cast<uint16_t>(cur_k);
-        pB.dValue = static_cast<uint16_t>(cur_n);
-        pB.srcDValue = static_cast<uint16_t>(N);
-        pB.dstNzC0Stride = static_cast<uint16_t>(BK_L1);
-        AscendC::DataCopy(bL1, bG[static_cast<int64_t>(k0) * N + n0], pB);
+        AscendC::Nd2NzParams pB;
+        pB.ndNum = 1;
+        pB.srcNdMatrixStride = 0;
+        pB.dstNzNStride = 1;
+        pB.dstNzMatrixStride = 0;
+        if constexpr (TRANS_B) {
+            pB.nValue = static_cast<uint16_t>(cur_n);
+            pB.dValue = static_cast<uint16_t>(cur_k);
+            pB.srcDValue = static_cast<uint16_t>(K);
+            pB.dstNzC0Stride = static_cast<uint16_t>(BN);
+            AscendC::DataCopy(bL1, bG[static_cast<int64_t>(n0) * K + k0], pB);
+        } else {
+            pB.nValue = static_cast<uint16_t>(cur_k);
+            pB.dValue = static_cast<uint16_t>(cur_n);
+            pB.srcDValue = static_cast<uint16_t>(N);
+            pB.dstNzC0Stride = static_cast<uint16_t>(BK_L1);
+            AscendC::DataCopy(bL1, bG[static_cast<int64_t>(k0) * N + n0], pB);
+        }
     }
     inQB1.EnQue(bL1);
 }
@@ -112,7 +140,7 @@ __aicore__ inline void raw_drain_fixpipe(
     outQCO1.FreeTensor(l0cOut);
 }
 
-template <int32_t BM, int32_t BN, int32_t BK_L1, int32_t BK_L0, int32_t L0C_DEPTH, int32_t GROUP_M, bool TRANS_B>
+template <int32_t BM, int32_t BN, int32_t BK_L1, int32_t BK_L0, int32_t L0C_DEPTH, int32_t GROUP_M, bool TRANS_B, bool B_IS_NZ = false>
 __aicore__ inline void run_raw_cube_gemm(
     GM_ADDR a_gm,
     GM_ADDR b_gm,
@@ -181,7 +209,7 @@ __aicore__ inline void run_raw_cube_gemm(
         int32_t n0 = first_nt * BN;
         int32_t cur_m = (M - m0 > BM) ? BM : (M - m0);
         int32_t cur_n = (N - n0 > BN) ? BN : (N - n0);
-        raw_enqueue_l1_k<BM, BN, BK_L1, TRANS_B>(inQA1, inQB1, aG, bG, N, K, m0, cur_m, n0, cur_n, 0);
+        raw_enqueue_l1_k<BM, BN, BK_L1, TRANS_B, B_IS_NZ>(inQA1, inQB1, aG, bG, N, K, m0, cur_m, n0, cur_n, 0);
     }
 
     bool has_pending_fix = false;
@@ -212,9 +240,9 @@ __aicore__ inline void run_raw_cube_gemm(
 
         for (int32_t kt = 0; kt < k_tiles; ++kt) {
             if (kt + 1 < k_tiles) {
-                raw_enqueue_l1_k<BM, BN, BK_L1, TRANS_B>(inQA1, inQB1, aG, bG, N, K, m0, cur_m, n0, cur_n, kt + 1);
+                raw_enqueue_l1_k<BM, BN, BK_L1, TRANS_B, B_IS_NZ>(inQA1, inQB1, aG, bG, N, K, m0, cur_m, n0, cur_n, kt + 1);
             } else if (has_next_tile) {
-                raw_enqueue_l1_k<BM, BN, BK_L1, TRANS_B>(
+                raw_enqueue_l1_k<BM, BN, BK_L1, TRANS_B, B_IS_NZ>(
                     inQA1, inQB1, aG, bG, N, K, next_m0, next_cur_m, next_n0, next_cur_n, 0);
             }
 
@@ -425,5 +453,71 @@ extern "C" __global__ __aicore__ void raw_910c_cube_128x256_k256_nt(
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
     if (M <= 0 || N <= 0 || K <= 0) return;
-    run_raw_cube_gemm<128, 256, 256, 64, 1, 8, false>(a_gm, b_gm, c_gm, M, N, K);
+    run_raw_cube_gemm<128, 256, 256, 64, 1, 8, false, false>(a_gm, b_gm, c_gm, M, N, K);
+}
+
+// --- FRACTAL_NZ weights (format=29), trans_b = 1 (logical [N, K], physical [K/16, N/16, 16, 16]) ---
+extern "C" __global__ __aicore__ void raw_910c_cube_16x96_k512_nz_t(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_gemm<16, 96, 512, 128, 2, 4, true, true>(a_gm, b_gm, c_gm, M, N, K);
+}
+
+extern "C" __global__ __aicore__ void raw_910c_cube_48x96_k512_nz_t(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_gemm<48, 96, 512, 128, 2, 4, true, true>(a_gm, b_gm, c_gm, M, N, K);
+}
+
+extern "C" __global__ __aicore__ void raw_910c_cube_128x128_k256_nz_t(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_gemm<128, 128, 256, 64, 2, 8, true, true>(a_gm, b_gm, c_gm, M, N, K);
+}
+
+extern "C" __global__ __aicore__ void raw_910c_cube_128x256_k256_nz_t(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_gemm<128, 256, 256, 64, 1, 8, true, true>(a_gm, b_gm, c_gm, M, N, K);
+}
+
+// --- FRACTAL_NZ weights (format=29), trans_b = 0 (logical [K, N], physical [N/16, K/16, 16, 16]) ---
+extern "C" __global__ __aicore__ void raw_910c_cube_16x96_k512_nz_nt(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_gemm<16, 96, 512, 128, 2, 4, false, true>(a_gm, b_gm, c_gm, M, N, K);
+}
+
+extern "C" __global__ __aicore__ void raw_910c_cube_48x96_k512_nz_nt(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_gemm<48, 96, 512, 128, 2, 4, false, true>(a_gm, b_gm, c_gm, M, N, K);
+}
+
+extern "C" __global__ __aicore__ void raw_910c_cube_128x128_k256_nz_nt(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_gemm<128, 128, 256, 64, 2, 8, false, true>(a_gm, b_gm, c_gm, M, N, K);
+}
+
+extern "C" __global__ __aicore__ void raw_910c_cube_128x256_k256_nz_nt(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_gemm<128, 256, 256, 64, 1, 8, false, true>(a_gm, b_gm, c_gm, M, N, K);
 }
