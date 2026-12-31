@@ -38,6 +38,7 @@ endif()
 # Core production Ascend C kernels (zero aclnn, zero PyTorch)
 ascendc_library(rawops_910c_kernels STATIC
     src/raw_cube_gemm.cpp
+    src/raw_aiv_hc.cpp
 )
 
 # Reusable static C-ABI library (for embedding directly into parent libs like libxengine_ascend_ops.so)
