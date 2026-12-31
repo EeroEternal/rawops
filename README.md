@@ -1,6 +1,10 @@
-# ftlc-gemm
+# rawops
 
-Zero-PyTorch / Zero-Python / Zero-Triton **BF16 GEMM/GEMV** prototype built with:
+Zero-PyTorch / Zero-Python / Zero-Triton / Zero-`aclnn` bare-metal GPU & NPU operators:
+- **NVIDIA Blackwell (`sm_120`, RTX 5090)**: pure C++23 FTLC `-fdlopen` Host + PTX `mma.sync` / Decode GEMV BF16 kernels (`src/`).
+- **Huawei Ascend 910C (`Ascend910_9392`)**: pure C++23 Host + RAW 4-stage ping-pong Ascend C Cube BF16 GEMM (`ascend910c/`, see [ascend910c/README.md](ascend910c/README.md) — `2.21×–2.39×` vs XEngine baseline, beats CANN `aclnnMm` on 5/7 shapes).
+
+## NVIDIA SM120 Architecture
 - **Host (`src/host_bench.cpp`)**: Pure C++23 compiled with **`ftlc -std=c++23 -O3 -fdlopen`** (zero CUDA headers; loads `libcuda.so.1` via `dlopen`/`dlsym` and launches AOT `.cubin` directly via `cuLaunchKernel`).
 - **Device (`src/gemm_kernels.cu`)**: Pure CUDA C++ + inline PTX compiled AOT via `nvcc -arch=sm_120 --cubin`, progressing from textbook tiling to FlashInfer-inspired Decode GEMV & Split-K Tensor Core MMA.
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(ftlc_910c_gemm LANGUAGES CXX)
+project(rawops_910c LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
@@ -28,30 +28,30 @@ endif()
 
 include(${ASCENDC_CMAKE_DIR}/ascendc.cmake)
 
-ascendc_library(ftlc_910c_kernels STATIC
+ascendc_library(rawops_910c_kernels STATIC
     src/baseline_cube_gemm.cpp
     src/new_cube_gemm.cpp
     src/raw_cube_gemm.cpp
 )
 
-add_library(ftlc_910c_gemm SHARED
+add_library(rawops_910c SHARED
     src/ops_bridge.cpp
 )
 
-target_include_directories(ftlc_910c_gemm PRIVATE
-    ${CMAKE_BINARY_DIR}/include/ftlc_910c_kernels
+target_include_directories(rawops_910c PRIVATE
+    ${CMAKE_BINARY_DIR}/include/rawops_910c_kernels
     ${ASCEND_CANN_PACKAGE_PATH}/include
     ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/include
 )
-target_link_directories(ftlc_910c_gemm PRIVATE
+target_link_directories(rawops_910c PRIVATE
     ${ASCEND_CANN_PACKAGE_PATH}/lib64
     ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/lib64
 )
-target_link_libraries(ftlc_910c_gemm PRIVATE
-    ftlc_910c_kernels
+target_link_libraries(rawops_910c PRIVATE
+    rawops_910c_kernels
     ascendcl
     opapi
     runtime
     ${CMAKE_DL_LIBS}
 )
-target_compile_options(ftlc_910c_gemm PRIVATE -O3 -fPIC)
+target_compile_options(rawops_910c PRIVATE -O3 -fPIC)

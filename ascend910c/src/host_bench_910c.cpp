@@ -1,6 +1,6 @@
 // Pure C++23 Host Benchmark for Huawei Ascend 910C (Ascend910_9392)
 // ZERO PyTorch, ZERO torch_npu, ZERO Python, ZERO CANN headers!
-// Dynamically loads libascendcl.so and libftlc_910c_gemm.so via dlopen/dlsym.
+// Dynamically loads libascendcl.so and librawops_910c.so via dlopen/dlsym.
 // Compares:
 //   1. XEngine Baseline 910C BF16 GEMM (dsv41_cube_bf16_gemm: 128x128x64 row-major)
 //   2. Huawei CANN official aclnnMm (libopapi.so)
@@ -219,7 +219,7 @@ void print_row(const char* name, int M, int N, int K, double us, Accuracy acc, d
 
 int main(int argc, char** argv) {
     int dev_id = (argc > 1) ? std::atoi(argv[1]) : 0;
-    const char* ops_so = (argc > 2) ? argv[2] : "./build/libftlc_910c_gemm.so";
+    const char* ops_so = (argc > 2) ? argv[2] : "./build/librawops_910c.so";
 
     AclRuntime acl;
     acl.load();
