@@ -12,6 +12,11 @@
 #include "aclrtlaunch_new_910c_cube_128x128_k128_swz.h"
 #include "aclrtlaunch_new_910c_cube_128x256_l0c.h"
 #include "aclrtlaunch_new_910c_cube_256x256_k128.h"
+#include "aclrtlaunch_raw_910c_cube_16x96_k512.h"
+#include "aclrtlaunch_raw_910c_cube_48x96_k512.h"
+#include "aclrtlaunch_raw_910c_cube_128x128_k256.h"
+#include "aclrtlaunch_raw_910c_cube_128x256_k256.h"
+#include "aclrtlaunch_raw_910c_cube_256x128_k256.h"
 
 extern "C" {
 
@@ -57,6 +62,49 @@ void launch_new_cube_256x256_k128(
     int32_t tasks = ((M + 255) / 256) * ((N + 255) / 256);
     uint32_t block_dim = static_cast<uint32_t>(tasks < max_aic ? tasks : max_aic);
     ACLRT_LAUNCH_KERNEL(new_910c_cube_256x256_k128)(
+        block_dim, reinterpret_cast<aclrtStream>(stream), a, b, c, M, N, K);
+}
+
+void launch_raw_cube_decode(
+    void* a, void* b, void* c, int32_t M, int32_t N, int32_t K, int32_t max_aic, void* stream)
+{
+    if (M <= 16) {
+        int32_t tasks = ((M + 15) / 16) * ((N + 95) / 96);
+        uint32_t block_dim = static_cast<uint32_t>(tasks < max_aic ? tasks : max_aic);
+        ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x96_k512)(
+            block_dim, reinterpret_cast<aclrtStream>(stream), a, b, c, M, N, K);
+    } else {
+        int32_t tasks = ((M + 47) / 48) * ((N + 95) / 96);
+        uint32_t block_dim = static_cast<uint32_t>(tasks < max_aic ? tasks : max_aic);
+        ACLRT_LAUNCH_KERNEL(raw_910c_cube_48x96_k512)(
+            block_dim, reinterpret_cast<aclrtStream>(stream), a, b, c, M, N, K);
+    }
+}
+
+void launch_raw_cube_128x128(
+    void* a, void* b, void* c, int32_t M, int32_t N, int32_t K, int32_t max_aic, void* stream)
+{
+    int32_t tasks = ((M + 127) / 128) * ((N + 127) / 128);
+    uint32_t block_dim = static_cast<uint32_t>(tasks < max_aic ? tasks : max_aic);
+    ACLRT_LAUNCH_KERNEL(raw_910c_cube_128x128_k256)(
+        block_dim, reinterpret_cast<aclrtStream>(stream), a, b, c, M, N, K);
+}
+
+void launch_raw_cube_128x256(
+    void* a, void* b, void* c, int32_t M, int32_t N, int32_t K, int32_t max_aic, void* stream)
+{
+    int32_t tasks = ((M + 127) / 128) * ((N + 255) / 256);
+    uint32_t block_dim = static_cast<uint32_t>(tasks < max_aic ? tasks : max_aic);
+    ACLRT_LAUNCH_KERNEL(raw_910c_cube_128x256_k256)(
+        block_dim, reinterpret_cast<aclrtStream>(stream), a, b, c, M, N, K);
+}
+
+void launch_raw_cube_256x128(
+    void* a, void* b, void* c, int32_t M, int32_t N, int32_t K, int32_t max_aic, void* stream)
+{
+    int32_t tasks = ((M + 255) / 256) * ((N + 127) / 128);
+    uint32_t block_dim = static_cast<uint32_t>(tasks < max_aic ? tasks : max_aic);
+    ACLRT_LAUNCH_KERNEL(raw_910c_cube_256x128_k256)(
         block_dim, reinterpret_cast<aclrtStream>(stream), a, b, c, M, N, K);
 }
 

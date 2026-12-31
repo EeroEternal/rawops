@@ -91,6 +91,10 @@ struct OpsLib {
     void (*new_cube_128x128)(void*, void*, void*, int32_t, int32_t, int32_t, int32_t, void*) = nullptr;
     void (*new_cube_128x256_l0c)(void*, void*, void*, int32_t, int32_t, int32_t, int32_t, void*) = nullptr;
     void (*new_cube_256x256)(void*, void*, void*, int32_t, int32_t, int32_t, int32_t, void*) = nullptr;
+    void (*raw_64x96)(void*, void*, void*, int32_t, int32_t, int32_t, int32_t, void*) = nullptr;
+    void (*raw_128x128)(void*, void*, void*, int32_t, int32_t, int32_t, int32_t, void*) = nullptr;
+    void (*raw_128x256)(void*, void*, void*, int32_t, int32_t, int32_t, int32_t, void*) = nullptr;
+    void (*raw_256x128)(void*, void*, void*, int32_t, int32_t, int32_t, int32_t, void*) = nullptr;
     int (*aclnn_mm)(void*, void*, void*, int32_t, int32_t, int32_t, void*, uint64_t, void*) = nullptr;
 
     template <typename T>
@@ -114,6 +118,10 @@ struct OpsLib {
         new_cube_128x128 = sym<decltype(new_cube_128x128)>("launch_new_cube_128x128_k128");
         new_cube_128x256_l0c = sym<decltype(new_cube_128x256_l0c)>("launch_new_cube_128x256_l0c");
         new_cube_256x256 = sym<decltype(new_cube_256x256)>("launch_new_cube_256x256_k128");
+        raw_64x96 = sym<decltype(raw_64x96)>("launch_raw_cube_decode");
+        raw_128x128 = sym<decltype(raw_128x128)>("launch_raw_cube_128x128");
+        raw_128x256 = sym<decltype(raw_128x256)>("launch_raw_cube_128x256");
+        raw_256x128 = sym<decltype(raw_256x128)>("launch_raw_cube_256x128");
         aclnn_mm = sym<decltype(aclnn_mm)>("launch_aclnn_mm");
     }
 };
@@ -353,6 +361,58 @@ int main(int argc, char** argv) {
             acl_check(acl.aclrtMemcpy(hOut.data(), c_elems * 2, dC, c_elems * 2, ACL_MEMCPY_DEVICE_TO_HOST), "DtoH 256");
             double c256_us = bench_us(acl, stream, dL2, l2_bytes, 5, iters, launch_256);
             print_row("NEW Cube 256x256x128 Swz", M, N, K, c256_us, compare_bf16(hOut, hRef), base_us);
+        }
+
+        // 6. RAW 4-stage Ping-Pong: 64x96 (M <= 192)
+        if (M <= 192) {
+            auto launch_r = [&]() {
+                ops.raw_64x96(dA, dB, dC, M, N, K, static_cast<int32_t>(num_aic), stream);
+            };
+            acl_check(acl.aclrtMemsetAsync(dC, c_elems * 2, 0, c_elems * 2, stream), "zero r64x96");
+            launch_r();
+            acl_check(acl.aclrtSynchronizeStream(stream), "sync r64x96");
+            acl_check(acl.aclrtMemcpy(hOut.data(), c_elems * 2, dC, c_elems * 2, ACL_MEMCPY_DEVICE_TO_HOST), "DtoH r64x96");
+            double us = bench_us(acl, stream, dL2, l2_bytes, 5, iters, launch_r);
+            print_row("RAW 16/48x96 PingPong K512", M, N, K, us, compare_bf16(hOut, hRef), base_us);
+        }
+
+        // 7. RAW 4-stage Ping-Pong: 128x128 (2-deep L0C!)
+        {
+            auto launch_r = [&]() {
+                ops.raw_128x128(dA, dB, dC, M, N, K, static_cast<int32_t>(num_aic), stream);
+            };
+            acl_check(acl.aclrtMemsetAsync(dC, c_elems * 2, 0, c_elems * 2, stream), "zero r128");
+            launch_r();
+            acl_check(acl.aclrtSynchronizeStream(stream), "sync r128");
+            acl_check(acl.aclrtMemcpy(hOut.data(), c_elems * 2, dC, c_elems * 2, ACL_MEMCPY_DEVICE_TO_HOST), "DtoH r128");
+            double us = bench_us(acl, stream, dL2, l2_bytes, 5, iters, launch_r);
+            print_row("RAW 128x128 PingPong (2L0C)", M, N, K, us, compare_bf16(hOut, hRef), base_us);
+        }
+
+        // 8. RAW 4-stage Ping-Pong: 128x256 (128KB L0C)
+        if (M >= 48) {
+            auto launch_r = [&]() {
+                ops.raw_128x256(dA, dB, dC, M, N, K, static_cast<int32_t>(num_aic), stream);
+            };
+            acl_check(acl.aclrtMemsetAsync(dC, c_elems * 2, 0, c_elems * 2, stream), "zero r128x256");
+            launch_r();
+            acl_check(acl.aclrtSynchronizeStream(stream), "sync r128x256");
+            acl_check(acl.aclrtMemcpy(hOut.data(), c_elems * 2, dC, c_elems * 2, ACL_MEMCPY_DEVICE_TO_HOST), "DtoH r128x256");
+            double us = bench_us(acl, stream, dL2, l2_bytes, 5, iters, launch_r);
+            print_row("RAW 128x256 PingPong (K256)", M, N, K, us, compare_bf16(hOut, hRef), base_us);
+        }
+
+        // 9. RAW 4-stage Ping-Pong: 256x128 (128KB L0C)
+        if (M >= 192) {
+            auto launch_r = [&]() {
+                ops.raw_256x128(dA, dB, dC, M, N, K, static_cast<int32_t>(num_aic), stream);
+            };
+            acl_check(acl.aclrtMemsetAsync(dC, c_elems * 2, 0, c_elems * 2, stream), "zero r256x128");
+            launch_r();
+            acl_check(acl.aclrtSynchronizeStream(stream), "sync r256x128");
+            acl_check(acl.aclrtMemcpy(hOut.data(), c_elems * 2, dC, c_elems * 2, ACL_MEMCPY_DEVICE_TO_HOST), "DtoH r256x128");
+            double us = bench_us(acl, stream, dL2, l2_bytes, 5, iters, launch_r);
+            print_row("RAW 256x128 PingPong (K256)", M, N, K, us, compare_bf16(hOut, hRef), base_us);
         }
     }
 

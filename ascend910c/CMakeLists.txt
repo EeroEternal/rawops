@@ -31,6 +31,7 @@ include(${ASCENDC_CMAKE_DIR}/ascendc.cmake)
 ascendc_library(ftlc_910c_kernels STATIC
     src/baseline_cube_gemm.cpp
     src/new_cube_gemm.cpp
+    src/raw_cube_gemm.cpp
 )
 
 add_library(ftlc_910c_gemm SHARED
