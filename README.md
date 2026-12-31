@@ -1,8 +1,24 @@
 # rawops
 
-Zero-PyTorch / Zero-Python / Zero-Triton / Zero-`aclnn` bare-metal GPU & NPU operators:
+Zero-PyTorch / Zero-Python / Zero-Triton / Zero-`aclnn` bare-metal GPU & NPU operator library:
+- **Huawei Ascend 910C (`Ascend910_9392`)**: pure C-ABI library (`include/rawops/rawops_910c.h`, `librawops_910c.so`, `rawops_910c_static`) with RAW 4-stage ping-pong Ascend C Cube BF16 GEMM (`ascend910c/`, see [ascend910c/README.md](ascend910c/README.md) — `2.21×–2.39×` vs XEngine baseline, beats CANN `aclnnMm` on 5/7 shapes).
 - **NVIDIA Blackwell (`sm_120`, RTX 5090)**: pure C++23 FTLC `-fdlopen` Host + PTX `mma.sync` / Decode GEMV BF16 kernels (`src/`).
-- **Huawei Ascend 910C (`Ascend910_9392`)**: pure C++23 Host + RAW 4-stage ping-pong Ascend C Cube BF16 GEMM (`ascend910c/`, see [ascend910c/README.md](ascend910c/README.md) — `2.21×–2.39×` vs XEngine baseline, beats CANN `aclnnMm` on 5/7 shapes).
+
+## Using as an External Library (e.g. in `XEngine/deps/rawops`)
+
+```cmake
+# Static embedding into an existing C-ABI library (zero extra .so to deploy):
+add_subdirectory(deps/rawops/ascend910c rawops_910c_build)
+target_link_libraries(your_target PRIVATE rawops_910c_static)
+```
+
+```c
+#include "rawops/rawops_910c.h"
+// Auto-dispatches 16x96 / 48x96 K512 (decode) or 128x256 / 128x128 K256 (prefill)
+int st = rawops_910c_bf16_gemm(a, b, c, M, N, K, /*trans_b=*/1, /*out_f32=*/0, max_aic, stream);
+```
+
+Or load `librawops_910c.so` directly via `dlopen` / Python `ctypes`.
 
 ## NVIDIA SM120 Architecture
 - **Host (`src/host_bench.cpp`)**: Pure C++23 compiled with **`ftlc -std=c++23 -O3 -fdlopen`** (zero CUDA headers; loads `libcuda.so.1` via `dlopen`/`dlsym` and launches AOT `.cubin` directly via `cuLaunchKernel`).

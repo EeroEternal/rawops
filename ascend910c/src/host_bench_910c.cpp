@@ -219,7 +219,7 @@ void print_row(const char* name, int M, int N, int K, double us, Accuracy acc, d
 
 int main(int argc, char** argv) {
     int dev_id = (argc > 1) ? std::atoi(argv[1]) : 0;
-    const char* ops_so = (argc > 2) ? argv[2] : "./build/librawops_910c.so";
+    const char* ops_so = (argc > 2) ? argv[2] : "./build/librawops_910c_bench.so";
 
     AclRuntime acl;
     acl.load();
