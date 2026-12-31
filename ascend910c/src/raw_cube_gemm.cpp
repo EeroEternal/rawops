@@ -646,22 +646,6 @@ extern "C" __global__ __aicore__ void raw_910c_cube_48x32_k1280_nz_t(
     run_raw_cube_gemm<48, 32, 1280, 256, 1, 4, true, true>(a_gm, b_gm, c_gm, M, N, K);
 }
 
-extern "C" __global__ __aicore__ void raw_910c_cube_16x64_k640_nz_t(
-    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
-{
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
-    if (M <= 0 || N <= 0 || K <= 0) return;
-    run_raw_cube_gemm<16, 64, 640, 128, 1, 4, true, true>(a_gm, b_gm, c_gm, M, N, K);
-}
-
-extern "C" __global__ __aicore__ void raw_910c_cube_48x64_k640_nz_t(
-    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
-{
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
-    if (M <= 0 || N <= 0 || K <= 0) return;
-    run_raw_cube_gemm<48, 64, 640, 128, 1, 4, true, true>(a_gm, b_gm, c_gm, M, N, K);
-}
-
 extern "C" __global__ __aicore__ void raw_910c_cube_16x96_k512_nz_t(
     GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
 {
@@ -725,22 +709,6 @@ extern "C" __global__ __aicore__ void raw_910c_cube_48x32_k1280_nz_nt(
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
     if (M <= 0 || N <= 0 || K <= 0) return;
     run_raw_cube_gemm<48, 32, 1280, 256, 1, 4, false, true>(a_gm, b_gm, c_gm, M, N, K);
-}
-
-extern "C" __global__ __aicore__ void raw_910c_cube_16x64_k640_nz_nt(
-    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
-{
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
-    if (M <= 0 || N <= 0 || K <= 0) return;
-    run_raw_cube_gemm<16, 64, 640, 128, 1, 4, false, true>(a_gm, b_gm, c_gm, M, N, K);
-}
-
-extern "C" __global__ __aicore__ void raw_910c_cube_48x64_k640_nz_nt(
-    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
-{
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
-    if (M <= 0 || N <= 0 || K <= 0) return;
-    run_raw_cube_gemm<48, 64, 640, 128, 1, 4, false, true>(a_gm, b_gm, c_gm, M, N, K);
 }
 
 extern "C" __global__ __aicore__ void raw_910c_cube_16x96_k512_nz_nt(
