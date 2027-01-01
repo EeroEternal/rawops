@@ -347,11 +347,29 @@ int32_t rawops_q4_ple_dilated_conv1d_add(const rawops_q4_ple_conv_desc_t* d, voi
 
 int32_t rawops_q4_gdn_conv1d(const rawops_q4_gdn_conv_desc_t* d, void* stream) {
     if (!d || d->struct_size < offsetof(rawops_q4_gdn_conv_desc_t, save_conv_states)) return -1;
+    if ((d->flags & ~(RAWOPS_Q4_GDN_RING4 | RAWOPS_Q4_SAVE_STATES | RAWOPS_Q4_GDN_APC_SAVE)) != 0u) return -1;
     const bool req_save = (d->flags & RAWOPS_Q4_SAVE_STATES) != 0u;
+    const bool req_apc  = (d->flags & RAWOPS_Q4_GDN_APC_SAVE) != 0u;
     void* save_conv = nullptr;
+    void* apc_conv = nullptr;
+    const void* apc_src = nullptr;
+    const void* apc_dst = nullptr;
+    int32_t num_apc = 0;
     if (req_save) {
-        if (d->struct_size < sizeof(*d) || !d->save_conv_states) return -1;
+        if (d->struct_size < offsetof(rawops_q4_gdn_conv_desc_t, apc_conv_states) || !d->save_conv_states) return -1;
         save_conv = d->save_conv_states;
+    }
+    if (req_apc) {
+        if (req_save || d->is_decode || d->struct_size < sizeof(*d)) return -1;
+        if (d->num_apc_ckpts < 0 || d->num_apc_ckpts > 1024) return -1;
+        if (d->num_apc_ckpts > 0) {
+            if (!d->apc_conv_states || !d->apc_src_rows_i32 || !d->apc_dst_ids_i32) return -1;
+            if (d->num_rows < 16) return -1;
+            apc_conv = d->apc_conv_states;
+            apc_src  = d->apc_src_rows_i32;
+            apc_dst  = d->apc_dst_ids_i32;
+            num_apc  = d->num_apc_ckpts;
+        }
     }
     if (d->num_seqs <= 0 || d->conv_dim <= 0) return 0;
     auto st = reinterpret_cast<aclrtStream>(stream);
@@ -361,8 +379,10 @@ int32_t rawops_q4_gdn_conv1d(const rawops_q4_gdn_conv_desc_t* d, void* stream) {
             ? 1280
             : (((d->conv_dim % 640) == 0) ? 640 : (((d->conv_dim % 512) == 0) ? 512 : 256));
         int32_t n_chunks = d->conv_dim / chunk;
+        const int64_t state_tasks = static_cast<int64_t>(d->num_seqs + num_apc) * n_chunks;
+        if (state_tasks > static_cast<int64_t>(INT32_MAX - 48)) return -1;
         uint32_t bd_tiles = q4_clamp_aiv(static_cast<int64_t>((d->num_rows + 7) / 8) * n_chunks, d->max_aiv);
-        uint32_t bd_state = q4_clamp_aiv(static_cast<int64_t>(d->num_seqs) * n_chunks, d->max_aiv);
+        uint32_t bd_state = q4_clamp_aiv(state_tasks, d->max_aiv);
         RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_conv1d_prefill_fwd)(
             bd_tiles, st, mut(d->qkvzba), mut(d->conv_w), d->conv_states, d->out_bf16,
             mut(d->qsl_i32), mut(d->req_slots_i32), mut(d->positions_i32),
@@ -370,7 +390,7 @@ int32_t rawops_q4_gdn_conv1d(const rawops_q4_gdn_conv_desc_t* d, void* stream) {
         RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_conv1d_prefill_state)(
             bd_state, st, mut(d->qkvzba), d->conv_states,
             mut(d->qsl_i32), mut(d->req_slots_i32), mut(d->positions_i32),
-            nullptr, nullptr, nullptr, d->num_seqs, 0, d->conv_dim, d->proj_dim, ring4));
+            apc_conv, mut(apc_src), mut(apc_dst), d->num_seqs, num_apc, d->conv_dim, d->proj_dim, ring4));
     } else {
         int32_t n_chunks = d->conv_dim / 256;
         uint32_t bd = q4_clamp_aiv(static_cast<int64_t>(d->num_seqs) * n_chunks, d->max_aiv);

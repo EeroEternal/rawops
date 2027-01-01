@@ -221,7 +221,8 @@ typedef struct rawops_q4_ple_conv_desc_t {
 } rawops_q4_ple_conv_desc_t;
 
 // 14. GDN causal conv1d
-#define RAWOPS_Q4_GDN_RING4 (1u << 0)
+#define RAWOPS_Q4_GDN_RING4    (1u << 0)
+#define RAWOPS_Q4_GDN_APC_SAVE (1u << 2)
 
 typedef struct rawops_q4_gdn_conv_desc_t {
     uint32_t    struct_size;
@@ -241,6 +242,11 @@ typedef struct rawops_q4_gdn_conv_desc_t {
     int32_t     max_aiv;
     int32_t     reserved;
     void*       save_conv_states; // optional [save_slots, 3, conv_dim] BF16 when flags & RAWOPS_Q4_SAVE_STATES
+    void*       apc_conv_states;  // optional [n_ckpt, 3, conv_dim] BF16 when flags & RAWOPS_Q4_GDN_APC_SAVE
+    const void* apc_src_rows_i32; // optional [num_apc_ckpts] I32 (prefill rows >= 2)
+    const void* apc_dst_ids_i32;  // optional [num_apc_ckpts] I32 (checkpoint slot IDs)
+    int32_t     num_apc_ckpts;    // 0..1024 when flags & RAWOPS_Q4_GDN_APC_SAVE
+    int32_t     reserved2;
 } rawops_q4_gdn_conv_desc_t;
 
 // 15. GDN delta recurrence + gated RMSNorm (supports zero-SyncAll Dv-split when v_splits in {2,4,8} and y_raw != NULL)

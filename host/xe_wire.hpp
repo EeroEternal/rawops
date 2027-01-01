@@ -490,6 +490,14 @@ struct ShmClient {
         return reinterpret_cast<const int32_t*>(plan_slot_base(step_id) + layout.global_kv_page_table_offset);
     }
 
+    const int32_t* plan_compressor_slot_ids(uint64_t step_id) const {
+        return reinterpret_cast<const int32_t*>(plan_slot_base(step_id) + layout.compressor_slot_ids_offset);
+    }
+
+    const uint8_t* plan_replay_mask(uint64_t step_id) const {
+        return reinterpret_cast<const uint8_t*>(plan_slot_base(step_id) + layout.replay_mask_offset);
+    }
+
     const float* plan_temperatures(uint64_t step_id) const {
         return reinterpret_cast<const float*>(plan_slot_base(step_id) + layout.temperatures_offset);
     }
