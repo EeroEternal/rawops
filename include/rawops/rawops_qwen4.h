@@ -150,6 +150,10 @@ typedef struct rawops_q4_p2p_ar_bf16_desc_t {
     int32_t     reserved;
 } rawops_q4_p2p_ar_bf16_desc_t;
 
+// Optional speculative verify intermediate state-save flag for recurrent ops
+// (PLE hist, PLE conv, GDN conv, GDN recurrence, QSA prologue).
+#define RAWOPS_Q4_SAVE_STATES (1u << 1)
+
 // 11. PLE N-gram lookup
 typedef struct rawops_q4_ple_ngram_desc_t {
     uint32_t    struct_size;
@@ -174,6 +178,7 @@ typedef struct rawops_q4_ple_ngram_desc_t {
     int32_t     H;
     int32_t     max_aiv;
     int32_t     reserved;
+    void*       save_tok_hist_i64; // optional [save_slots, 2] I64 when flags & RAWOPS_Q4_SAVE_STATES
 } rawops_q4_ple_ngram_desc_t;
 
 // 12. PLE signed-sqrt gate + norm
@@ -212,6 +217,7 @@ typedef struct rawops_q4_ple_conv_desc_t {
     int32_t     is_decode;
     int32_t     max_aiv;
     int32_t     reserved;
+    void*       save_conv_state; // optional [save_slots, 9, hc_hidden] BF16 when flags & RAWOPS_Q4_SAVE_STATES
 } rawops_q4_ple_conv_desc_t;
 
 // 14. GDN causal conv1d
@@ -234,6 +240,7 @@ typedef struct rawops_q4_gdn_conv_desc_t {
     int32_t     is_decode;
     int32_t     max_aiv;
     int32_t     reserved;
+    void*       save_conv_states; // optional [save_slots, 3, conv_dim] BF16 when flags & RAWOPS_Q4_SAVE_STATES
 } rawops_q4_gdn_conv_desc_t;
 
 // 15. GDN delta recurrence + gated RMSNorm (supports zero-SyncAll Dv-split when v_splits in {2,4,8} and y_raw != NULL)
@@ -262,6 +269,8 @@ typedef struct rawops_q4_gdn_rec_desc_t {
     int32_t     is_decode;
     int32_t     v_splits;      // 1 = fused single-kernel, 2/4/8 = 48-core pure AIV_ONLY Dv-split
     int32_t     max_aiv;
+    void*       save_ssm_states; // optional [save_ssm_slots, n_v, 128, 128] FP32 when flags & RAWOPS_Q4_SAVE_STATES
+    void*       save_ssm_deltas; // optional [save_ssm_slots, n_v, 3, 264] FP32 compact delta rollback
 } rawops_q4_gdn_rec_desc_t;
 
 // 15b. Fused GDN Decode (pure AIV_ONLY, Ring4 conv_states):
@@ -359,6 +368,7 @@ typedef struct rawops_q4_qsa_prologue_desc_t {
     float       eps;
     int32_t     is_decode;
     int32_t     max_aiv;
+    void*       save_idx_k_tails; // optional [save_slots, 3, 128] BF16 when flags & RAWOPS_Q4_SAVE_STATES
 } rawops_q4_qsa_prologue_desc_t;
 
 // 17. QSA Paged GQA (dense or sparse, optional Split-K)
@@ -550,13 +560,140 @@ typedef struct rawops_q4_tp_sample_prep_desc_t {
     int32_t     reserved;
 } rawops_q4_tp_sample_prep_desc_t;
 
+// 22. Ungrouped Gemma RMSNorm (for MTP pre_fc_norm_embedding [H] & pre_fc_norm_hidden [4*H])
+typedef struct rawops_q4_ungrouped_rmsnorm_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* x;               // [num_rows, D] BF16
+    const void* w;               // [D] BF16
+    void*       out;             // [num_rows, D] BF16
+    int32_t     num_rows;
+    int32_t     D;
+    float       eps;
+    int32_t     max_aiv;
+} rawops_q4_ungrouped_rmsnorm_desc_t;
+
+// 23. MTP 4-stream residual fusion: out[r, b, d] = bf16(fc_emb[r, d] + fc_hid[r, b, d])
+typedef struct rawops_q4_mtp_fuse_streams_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* fc_emb;          // [num_rows, H] BF16
+    const void* fc_hid;          // [num_rows, 4, H] BF16
+    void*       out;             // [num_rows, 4, H] BF16
+    int32_t     num_rows;
+    int32_t     H;
+    int32_t     max_aiv;
+} rawops_q4_mtp_fuse_streams_desc_t;
+
+// 24. MTP QSA idx_k_tails save (restore_mode=0) / restore (restore_mode=1) for ACLGraph tail steps
+typedef struct rawops_q4_mtp_idx_k_tail_copy_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    void*       tails_bf16;      // [state_slots, 3, 128] BF16
+    void*       saved_bf16;      // [num_seqs, 3, 128] BF16
+    const void* req_slots_i32;   // [num_seqs] I32
+    int32_t     num_seqs;
+    int32_t     restore_mode;    // 0 = save tails[slot] -> saved[s], 1 = restore saved[s] -> tails[slot]
+    int32_t     max_aiv;
+} rawops_q4_mtp_idx_k_tail_copy_desc_t;
+
+// 25. Single-launch Fused Batch State Rollback (and Hybrid APC full-state copy when save_ssm_deltas == NULL)
+typedef struct rawops_q4_batch_rollback_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    void*       ssm_states;       // [n_gdn_layers, max_slots_state, n_v, 128, 128] FP32
+    const void* save_ssm_states;  // [n_gdn_layers, max_slots_save_ssm, n_v, 128, 128] FP32
+    const void* save_ssm_deltas;  // optional [n_gdn_layers, max_slots_save_ssm, n_v, 3, 264] FP32 (NULL = direct copy)
+    void*       conv_states;      // [n_gdn_layers, max_slots_state, 3, conv_dim] BF16
+    const void* save_conv_states; // [n_gdn_layers, max_slots_save, 3, conv_dim] BF16
+    void*       idx_k_tails;      // [n_qsa_layers, max_slots_state, 3, 128] BF16
+    const void* save_idx_k_tails; // [n_qsa_layers, max_slots_save, 3, 128] BF16
+    void*       ple_conv_state;   // [max_slots_state, 9, hc_hidden] BF16
+    const void* save_ple_conv;    // [max_slots_save, 9, hc_hidden] BF16
+    void*       ple_tok_hist;     // [max_slots_state, 2] I64
+    const void* save_ple_hist;    // [max_slots_save, 2] I64
+    const void* dst_slots_i32;    // [num_rb] I32 (<0 skips entry)
+    const void* src_slots_i32;    // [num_rb] I32 (<0 skips entry; encoded s*4+(n_acc-1) when save_ssm_deltas != NULL)
+    int32_t     num_rb;
+    int32_t     n_gdn_layers;
+    int32_t     n_qsa_layers;
+    int32_t     max_slots_state;
+    int32_t     max_slots_save;
+    int32_t     max_slots_save_ssm;
+    int32_t     n_v;
+    int32_t     conv_dim;
+    int32_t     hc_hidden;
+    int32_t     max_aiv;
+} rawops_q4_batch_rollback_desc_t;
+
+// 26. Device-side Zero-CPU-Sync Greedy Verify + Rollback + MTP-K Full-Graph Staging
+typedef struct rawops_q4_stage_verify_mtp_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* out_tokens_i32;        // [total_verify_rows, 2] I32
+    const void* token_ids_i64;         // [total_verify_rows] I64
+    const void* positions_i32;         // [total_verify_rows] I32
+    const void* req_slots_i32;         // [num_seqs] I32
+    const void* qsl_i32;               // [num_seqs + 1] I32
+    const void* runner_bt_i32;         // [num_seqs, bt_stride] I32
+    void*       rb_dst_i32;            // [num_seqs] I32
+    void*       rb_src_i32;            // [num_seqs] I32
+    void*       mtp_tokens_i64;        // [mtp_bucket * (k_draft + 1)] I64
+    void*       mtp_positions_i32;     // [mtp_bucket * (k_draft + 1)] I32
+    void*       mtp_req_slots_i32;     // [mtp_bucket] I32
+    void*       mtp_slot_mapping_i64;  // [mtp_bucket * (k_draft + 1)] I64
+    void*       mtp_row_seq_ids_i32;   // [mtp_bucket * (k_draft + 1)] I32
+    void*       mtp_accept_src_rows_i64; // [mtp_bucket * (k_draft + 1)] I64
+    void*       mtp_qsl_i32;           // [mtp_bucket + 1] I32
+    void*       mtp_bt_i32;            // [mtp_bucket, bt_stride] I32
+    void*       mtp_batch_last_rows_i64; // [mtp_bucket] I64
+    void*       mtp_tail_req_slots_i32;  // [mtp_bucket] I32
+    void*       mtp_tail_positions_i32;  // [max(1, k_draft - 1), tail_stride] I32
+    void*       mtp_tail_slot_mapping_i64; // [max(1, k_draft - 1), tail_stride] I64
+    int32_t     num_seqs;
+    int32_t     mtp_bucket;
+    int32_t     total_verify_rows;
+    int32_t     k_draft;
+    int32_t     bt_stride;
+    int32_t     active_pages;
+    int32_t     page_block_tokens;
+    int32_t     dummy_slot;
+    int32_t     dummy_kv_page;
+    int32_t     tail_stride;
+} rawops_q4_stage_verify_mtp_desc_t;
+
+// 27. Gather 1D I32 array by I64 row indices (for MTP Step-0 pruning inside ACLGraph)
+typedef struct rawops_q4_gather_rows_i32_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* src_i32;
+    const void* indices_i64;
+    void*       dst_i32;
+    int32_t     num_out;
+    int32_t     reserved;
+} rawops_q4_gather_rows_i32_desc_t;
+
+// 28. Extract Top-1 Token IDs from Top-2 [num_seqs, 2] I32 -> dst_i32 & optional dst_i64
+typedef struct rawops_q4_extract_top1_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* top2_i32;
+    void*       dst_i32;         // optional [num_seqs] I32
+    void*       dst_i64;         // optional [num_seqs] I64
+    int32_t     num_seqs;
+    int32_t     reserved;
+} rawops_q4_extract_top1_desc_t;
+
 // C-ABI v6 entry points (all <= 2 pointer args)
 int32_t rawops_q4_bf16_nd_to_nz(const rawops_q4_nd_to_nz_desc_t* desc, void* stream);
 int32_t rawops_q4_quant_pack_w8a8_nz(const rawops_q4_quant_pack_w8a8_desc_t* desc, void* stream);
 int32_t rawops_q4_embed_hc_expand(const rawops_q4_embed_desc_t* desc, void* stream);
 int32_t rawops_q4_gather_rows_bf16(const rawops_q4_gather_rows_desc_t* desc, void* stream);
+int32_t rawops_q4_gather_rows_i32(const rawops_q4_gather_rows_i32_desc_t* desc, void* stream);
+int32_t rawops_q4_extract_top1_i32_i64(const rawops_q4_extract_top1_desc_t* desc, void* stream);
 int32_t rawops_q4_device_tokens(const rawops_q4_dev_tok_desc_t* desc, void* stream);
 int32_t rawops_q4_grouped_rmsnorm(const rawops_q4_grouped_rmsnorm_desc_t* desc, void* stream);
+int32_t rawops_q4_ungrouped_rmsnorm(const rawops_q4_ungrouped_rmsnorm_desc_t* desc, void* stream);
 int32_t rawops_q4_hc_down_act_vec(const rawops_q4_hc_down_vec_desc_t* desc, void* stream);
 int32_t rawops_q4_hc_up_mix_mean(const rawops_q4_hc_up_mix_desc_t* desc, void* stream);
 int32_t rawops_q4_hc_combine_rmsnorm(const rawops_q4_hc_combine_desc_t* desc, void* stream);
@@ -576,6 +713,10 @@ int32_t rawops_q4_tp_top2_argmax(const rawops_q4_tp_top2_desc_t* desc, void* str
 int32_t rawops_q4_qsa_sparse_idx(const rawops_q4_qsa_sparse_idx_desc_t* desc, void* stream);
 int32_t rawops_q4_qsa_sparse_idx_cube(const rawops_q4_qsa_sparse_idx_cube_desc_t* desc, void* stream);
 int32_t rawops_q4_tp_sample_prep(const rawops_q4_tp_sample_prep_desc_t* desc, void* stream);
+int32_t rawops_q4_mtp_fuse_streams(const rawops_q4_mtp_fuse_streams_desc_t* desc, void* stream);
+int32_t rawops_q4_mtp_idx_k_tail_copy(const rawops_q4_mtp_idx_k_tail_copy_desc_t* desc, void* stream);
+int32_t rawops_q4_batch_rollback_states(const rawops_q4_batch_rollback_desc_t* desc, void* stream);
+int32_t rawops_q4_stage_verify_rollback_mtp(const rawops_q4_stage_verify_mtp_desc_t* desc, void* stream);
 
 #ifdef __cplusplus
 }

@@ -167,8 +167,11 @@ struct RawOpsLib {
     int32_t (*q4_quant_pack_w8a8_nz)(const rawops_q4_quant_pack_w8a8_desc_t*, void*) = nullptr;
     int32_t (*q4_embed_hc_expand)(const rawops_q4_embed_desc_t*, void*) = nullptr;
     int32_t (*q4_gather_rows_bf16)(const rawops_q4_gather_rows_desc_t*, void*) = nullptr;
+    int32_t (*q4_gather_rows_i32)(const rawops_q4_gather_rows_i32_desc_t*, void*) = nullptr;
+    int32_t (*q4_extract_top1_i32_i64)(const rawops_q4_extract_top1_desc_t*, void*) = nullptr;
     int32_t (*q4_device_tokens)(const rawops_q4_dev_tok_desc_t*, void*) = nullptr;
     int32_t (*q4_grouped_rmsnorm)(const rawops_q4_grouped_rmsnorm_desc_t*, void*) = nullptr;
+    int32_t (*q4_ungrouped_rmsnorm)(const rawops_q4_ungrouped_rmsnorm_desc_t*, void*) = nullptr;
     int32_t (*q4_hc_down_act_vec)(const rawops_q4_hc_down_vec_desc_t*, void*) = nullptr;
     int32_t (*q4_hc_up_mix_mean)(const rawops_q4_hc_up_mix_desc_t*, void*) = nullptr;
     int32_t (*q4_hc_combine_rmsnorm)(const rawops_q4_hc_combine_desc_t*, void*) = nullptr;
@@ -188,6 +191,16 @@ struct RawOpsLib {
     int32_t (*q4_qsa_sparse_idx)(const rawops_q4_qsa_sparse_idx_desc_t*, void*) = nullptr;
     int32_t (*q4_qsa_sparse_idx_cube)(const rawops_q4_qsa_sparse_idx_cube_desc_t*, void*) = nullptr;
     int32_t (*q4_tp_sample_prep)(const rawops_q4_tp_sample_prep_desc_t*, void*) = nullptr;
+    int32_t (*q4_mtp_fuse_streams)(const rawops_q4_mtp_fuse_streams_desc_t*, void*) = nullptr;
+    int32_t (*q4_mtp_idx_k_tail_copy)(const rawops_q4_mtp_idx_k_tail_copy_desc_t*, void*) = nullptr;
+    int32_t (*q4_batch_rollback_states)(const rawops_q4_batch_rollback_desc_t*, void*) = nullptr;
+    int32_t (*q4_stage_verify_rollback_mtp)(const rawops_q4_stage_verify_mtp_desc_t*, void*) = nullptr;
+
+    bool has_qwen4_mtp() const {
+        return q4_gather_rows_i32 && q4_extract_top1_i32_i64 && q4_ungrouped_rmsnorm &&
+               q4_mtp_fuse_streams && q4_mtp_idx_k_tail_copy &&
+               q4_batch_rollback_states && q4_stage_verify_rollback_mtp;
+    }
 
     bool has_qwen4() const {
         return get_info && gemm_bf16 && hc_down_act && moe_w8a8 && p2p_ar_hc_rmsnorm &&
@@ -218,8 +231,11 @@ struct RawOpsLib {
         AscendRT::load_sym(handle, "rawops_q4_quant_pack_w8a8_nz", q4_quant_pack_w8a8_nz, false);
         AscendRT::load_sym(handle, "rawops_q4_embed_hc_expand", q4_embed_hc_expand, false);
         AscendRT::load_sym(handle, "rawops_q4_gather_rows_bf16", q4_gather_rows_bf16, false);
+        AscendRT::load_sym(handle, "rawops_q4_gather_rows_i32", q4_gather_rows_i32, false);
+        AscendRT::load_sym(handle, "rawops_q4_extract_top1_i32_i64", q4_extract_top1_i32_i64, false);
         AscendRT::load_sym(handle, "rawops_q4_device_tokens", q4_device_tokens, false);
         AscendRT::load_sym(handle, "rawops_q4_grouped_rmsnorm", q4_grouped_rmsnorm, false);
+        AscendRT::load_sym(handle, "rawops_q4_ungrouped_rmsnorm", q4_ungrouped_rmsnorm, false);
         AscendRT::load_sym(handle, "rawops_q4_hc_down_act_vec", q4_hc_down_act_vec, false);
         AscendRT::load_sym(handle, "rawops_q4_hc_up_mix_mean", q4_hc_up_mix_mean, false);
         AscendRT::load_sym(handle, "rawops_q4_hc_combine_rmsnorm", q4_hc_combine_rmsnorm, false);
@@ -239,6 +255,10 @@ struct RawOpsLib {
         AscendRT::load_sym(handle, "rawops_q4_qsa_sparse_idx", q4_qsa_sparse_idx, false);
         AscendRT::load_sym(handle, "rawops_q4_qsa_sparse_idx_cube", q4_qsa_sparse_idx_cube, false);
         AscendRT::load_sym(handle, "rawops_q4_tp_sample_prep", q4_tp_sample_prep, false);
+        AscendRT::load_sym(handle, "rawops_q4_mtp_fuse_streams", q4_mtp_fuse_streams, false);
+        AscendRT::load_sym(handle, "rawops_q4_mtp_idx_k_tail_copy", q4_mtp_idx_k_tail_copy, false);
+        AscendRT::load_sym(handle, "rawops_q4_batch_rollback_states", q4_batch_rollback_states, false);
+        AscendRT::load_sym(handle, "rawops_q4_stage_verify_rollback_mtp", q4_stage_verify_rollback_mtp, false);
         return ok;
     }
 };
