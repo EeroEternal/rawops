@@ -349,8 +349,19 @@ typedef struct rawops_q4_qsa_gqa_desc_t {
 } rawops_q4_qsa_gqa_desc_t;
 
 // 17b. Cube-Accelerated MIX_AIC_1_2 QSA Paged GQA (dense with Q-row grouping + Block-4 sparse + Split-K)
-//      Requires: 1 <= Hq <= 16, num_splits >= 1, flags in {0, RAWOPS_Q4_QSA_CUBE_GROUP_Q},
-//      ws_bytes >= min(max_aic, ceil(num_rows/q_group) * num_splits) * 192 KiB.
+//      Contract:
+//        - num_rows >= 0 (0 is a no-op after descriptor validation; < 0 returns -1),
+//          1 <= Hq <= 16, 1 <= max_pages <= INT32_MAX/16, 1 <= num_splits <= 64,
+//          max_aic >= 0 (0 defaults to 24; > 24 clamps to 24), max_aiv >= 0.
+//        - flags in {0, RAWOPS_Q4_QSA_CUBE_GROUP_Q}. RAWOPS_Q4_QSA_CUBE_GROUP_Q packs
+//          q_group = 16 / Hq consecutive same-sequence rows per Cube tile ONLY when dense
+//          (sparse_blks_i32 == NULL || max_sparse_blks == 0), num_splits == 1, and Hq <= 8;
+//          otherwise q_group = 1.
+//        - ws must be 64-byte aligned with ws_bytes >= grid * 192 KiB
+//          (grid = min(eff_max_aic, ceil(num_rows / q_group) * num_splits); returns -2 if too small).
+//        - Dense paged loads read full 16-token physical pages, so unused trailing slots of an
+//          allocated partial last page in k_cache/v_cache must hold finite BF16 values (no NaN/Inf).
+//        - Visible KV length (positions_i32[r] + 1) is safely clamped to [0, max_pages * 16].
 #define RAWOPS_Q4_QSA_CUBE_GROUP_Q  (1u << 0)
 
 typedef struct rawops_q4_qsa_gqa_cube_desc_t {

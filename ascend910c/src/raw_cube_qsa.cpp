@@ -80,6 +80,14 @@ __aicore__ inline void raw_qsa_sigmoid(
     AscendC::PipeBarrier<PIPE_V>();
 }
 
+__aicore__ inline int32_t raw_qsa_clamp_vis(int32_t pos, int32_t max_pages) {
+    if (pos < 0 || max_pages <= 0) return 0;
+    const int64_t cap = static_cast<int64_t>(max_pages) * RAW_QSA_PAGE_TOK;
+    const int64_t v = static_cast<int64_t>(pos) + 1;
+    const int64_t clamped = (v > cap) ? cap : v;
+    return static_cast<int32_t>(clamped > 2147483647ll ? 2147483647ll : clamped);
+}
+
 __aicore__ inline int32_t raw_qsa_aic_read_i32(
     const AscendC::GlobalTensor<int32_t>& g, int64_t idx)
 {
@@ -558,8 +566,8 @@ extern "C" __global__ __aicore__ void raw_910c_mix_qsa_paged_gqa(
     int32_t q_group = (!is_sparse && num_splits == 1 && q_group_arg > 1) ? q_group_arg : 1;
     if (q_group > max_qg) q_group = max_qg;
     if (q_group < 1) q_group = 1;
-    const int32_t n_chunks = (num_rows + q_group - 1) / q_group;
-    const int32_t total_tasks = n_chunks * num_splits;
+    const int64_t n_chunks = (static_cast<int64_t>(num_rows) + q_group - 1) / q_group;
+    const int64_t total_tasks = n_chunks * static_cast<int64_t>(num_splits);
 
     AscendC::InitSocState();
     int32_t n_aic = static_cast<int32_t>(AscendC::GetBlockNum());
@@ -567,7 +575,7 @@ extern "C" __global__ __aicore__ void raw_910c_mix_qsa_paged_gqa(
     if ASCEND_IS_AIV {
         core >>= 1;
     }
-    if (core >= total_tasks) return;
+    if (static_cast<int64_t>(core) >= total_tasks) return;
 
     __gm__ uint8_t* ws_base =
         reinterpret_cast<__gm__ uint8_t*>(ws_gm) + static_cast<int64_t>(core) * RAW_QSA_WS_STRIDE;
@@ -621,10 +629,10 @@ extern "C" __global__ __aicore__ void raw_910c_mix_qsa_paged_gqa(
         pipe.InitBuffer(inQB2, 2, RAW_QSA_KV_ELEMS * sizeof(bfloat16_t));               // 64 KiB
         pipe.InitBuffer(outQCO1, 2, RAW_QSA_O_ELEMS * sizeof(float));                   // 32 KiB
 
-        for (int32_t tid = core; tid < total_tasks; tid += n_aic) {
-            int32_t chunk_id = tid / num_splits;
-            int32_t sp = tid % num_splits;
-            int32_t r_beg = chunk_id * q_group;
+        for (int64_t tid = core; tid < total_tasks; tid += n_aic) {
+            int64_t chunk_id = tid / num_splits;
+            int32_t sp = static_cast<int32_t>(tid % num_splits);
+            int32_t r_beg = static_cast<int32_t>(chunk_id * q_group);
             int32_t r_end = r_beg + q_group;
             if (r_end > num_rows) r_end = num_rows;
             int32_t chunk_len = r_end - r_beg;
@@ -635,7 +643,7 @@ extern "C" __global__ __aicore__ void raw_910c_mix_qsa_paged_gqa(
             for (int32_t i = 0; i < chunk_len; ++i) {
                 int32_t p_val = raw_qsa_aic_read_i32(posG, r_beg + i);
                 int32_t s_val = raw_qsa_aic_read_i32(seqG, r_beg + i);
-                vis[i] = (p_val >= 0) ? (p_val + 1) : 0;
+                vis[i] = raw_qsa_clamp_vis(p_val, max_pages);
                 seqs[i] = s_val;
                 if (i > 0 && s_val != seqs[0]) all_same_seq = false;
             }
@@ -733,10 +741,10 @@ extern "C" __global__ __aicore__ void raw_910c_mix_qsa_paged_gqa(
     int32_t bt_loaded_seq = -1;
     int32_t bt_loaded_pages = 0;
 
-    for (int32_t tid = core; tid < total_tasks; tid += n_aic) {
-        int32_t chunk_id = tid / num_splits;
-        int32_t sp = tid % num_splits;
-        int32_t r_beg = chunk_id * q_group;
+    for (int64_t tid = core; tid < total_tasks; tid += n_aic) {
+        int64_t chunk_id = tid / num_splits;
+        int32_t sp = static_cast<int32_t>(tid % num_splits);
+        int32_t r_beg = static_cast<int32_t>(chunk_id * q_group);
         int32_t r_end = r_beg + q_group;
         if (r_end > num_rows) r_end = num_rows;
         int32_t chunk_len = r_end - r_beg;
@@ -755,7 +763,7 @@ extern "C" __global__ __aicore__ void raw_910c_mix_qsa_paged_gqa(
         for (int32_t i = 0; i < chunk_len; ++i) {
             int32_t pv = i32Buf.GetValue(i);
             int32_t sv = i32Buf.GetValue(32 + i);
-            vis[i] = (pv >= 0) ? (pv + 1) : 0;
+            vis[i] = raw_qsa_clamp_vis(pv, max_pages);
             seqs[i] = sv;
             if (i > 0 && sv != seqs[0]) all_same_seq = false;
         }
