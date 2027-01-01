@@ -74,6 +74,7 @@
 #include "aclrtlaunch_raw_910c_p2p_ar_reduce_hc_rmsnorm.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
@@ -729,7 +730,9 @@ int32_t rawops_910c_moe_w8a8(
     if (!x || !topk_ids || !topk_w || !w13_nz || !w13_sc || !w2_nz || !w2_sc || !out) return -1;
     if (!num_act || !slot_eid || !slot_cnt || !slot_xsc || !tok_map) return -1;
     if (!a13_zz || !c13_i32 || !a2_zz || !a2_sc || !c2_i32) return -1;
+    if (has_shared != 0 && (!shared_partial || !shared_gate)) return -1;
     if (T <= 0 || T > 128 || E_loc <= 0 || E_loc > 128 || top_k <= 0 || top_k > 16) return -1;
+    if (static_cast<int64_t>(T) * static_cast<int64_t>(top_k) > 1024) return -1;
     if (H <= 0 || H > 4096 || (H & 255) != 0) return -1;
     if (I <= 0 || I > 1024 || (I & 127) != 0 || ((2 * I) & 255) != 0) return -1;
     if (max_slots < 256) return -1;
@@ -749,45 +752,50 @@ int32_t rawops_910c_moe_w8a8(
     void* w2_m     = const_cast<void*>(w2_nz);
     void* w2s_m    = const_cast<void*>(w2_sc);
 
+    aclError err = ACL_SUCCESS;
     // Stage 1 (AIV_ONLY, 0 SyncAll): Replicated UB routing + fused per-slot INT8 quant & ZZ pack
-    ACLRT_LAUNCH_KERNEL(raw_910c_aiv_moe_route_quant_zz)(
+    err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_aiv_moe_route_quant_zz)(
         aiv_grid, st,
         x_m, tids_m, num_act, slot_eid, slot_cnt, slot_xsc, tok_map, a13_zz,
-        T, H, e_lo, E_loc, top_k, max_slots);
+        T, H, e_lo, E_loc, top_k, max_slots));
+    if (err != ACL_SUCCESS) return -1;
 
     // Stage 2 (AIC_ONLY, 0 SyncAll): Adaptive NT=64/128 24-core Cube W8A8 GMM13
     if ((H & 255) == 0) {
-        ACLRT_LAUNCH_KERNEL(raw_910c_cube_moe_w8a8_gmm_k256)(
-            aic_grid, st, num_act, slot_eid, a13_zz, w13_m, c13_i32, 2 * I, H, max_slots);
+        err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_moe_w8a8_gmm_k256)(
+            aic_grid, st, num_act, slot_eid, a13_zz, w13_m, c13_i32, 2 * I, H, max_slots));
     } else {
-        ACLRT_LAUNCH_KERNEL(raw_910c_cube_moe_w8a8_gmm_k128)(
-            aic_grid, st, num_act, slot_eid, a13_zz, w13_m, c13_i32, 2 * I, H, max_slots);
+        err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_moe_w8a8_gmm_k128)(
+            aic_grid, st, num_act, slot_eid, a13_zz, w13_m, c13_i32, 2 * I, H, max_slots));
     }
+    if (err != ACL_SUCCESS) return -1;
 
     // Stage 3 (AIV_ONLY, 0 SyncAll): Single-pass Dequant + Unclamped SwiGLU + INT8 Quant & a2_zz
-    ACLRT_LAUNCH_KERNEL(raw_910c_aiv_moe_swiglu_quant_zz)(
+    err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_aiv_moe_swiglu_quant_zz)(
         aiv_grid, st,
-        num_act, slot_eid, slot_cnt, slot_xsc, w13s_m, c13_i32, a2_zz, a2_sc, I);
+        num_act, slot_eid, slot_cnt, slot_xsc, w13s_m, c13_i32, a2_zz, a2_sc, I));
+    if (err != ACL_SUCCESS) return -1;
 
     // Stage 4 (AIC_ONLY, 0 SyncAll): Adaptive NT=64/128 24-core Cube W8A8 GMM2
     if ((I & 255) == 0) {
-        ACLRT_LAUNCH_KERNEL(raw_910c_cube_moe_w8a8_gmm_k256)(
-            aic_grid, st, num_act, slot_eid, a2_zz, w2_m, c2_i32, H, I, max_slots);
+        err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_moe_w8a8_gmm_k256)(
+            aic_grid, st, num_act, slot_eid, a2_zz, w2_m, c2_i32, H, I, max_slots));
     } else {
-        ACLRT_LAUNCH_KERNEL(raw_910c_cube_moe_w8a8_gmm_k128)(
-            aic_grid, st, num_act, slot_eid, a2_zz, w2_m, c2_i32, H, I, max_slots);
+        err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_moe_w8a8_gmm_k128)(
+            aic_grid, st, num_act, slot_eid, a2_zz, w2_m, c2_i32, H, I, max_slots));
     }
+    if (err != ACL_SUCCESS) return -1;
 
     // Stage 5 (AIV_ONLY, 0 SyncAll): Direct c2_i32 Dequant + Weighted Reduce + Shared Add
     int32_t tile_h = (T >= 8 && (H & 511) == 0) ? 512 : 256;
     int32_t total_htasks = T * (H / tile_h);
     uint32_t k5_grid = static_cast<uint32_t>(
         total_htasks < static_cast<int32_t>(aiv_grid) ? total_htasks : static_cast<int32_t>(aiv_grid));
-    ACLRT_LAUNCH_KERNEL(raw_910c_aiv_moe_dequant_reduce_shared)(
+    err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_aiv_moe_dequant_reduce_shared)(
         k5_grid, st,
         num_act, slot_eid, a2_sc, tok_map, tw_m, w2s_m, c2_i32, shp_m, shg_m, out,
-        T, H, top_k, has_shared);
-    return 0;
+        T, H, top_k, has_shared));
+    return (err == ACL_SUCCESS) ? 0 : -1;
 }
 
 // ============================================================================
@@ -882,11 +890,18 @@ int32_t rawops_moe_w8a8(const rawops_moe_w8a8_desc_t* d, void* stream) {
 }
 
 int32_t rawops_p2p_ar_hc_rmsnorm(const rawops_p2p_ar_hc_rmsnorm_desc_t* d, void* stream) {
+    constexpr int64_t kP2pDataSlotBytes = 8LL * 1024 * 1024;
     if (!d || d->struct_size < sizeof(rawops_p2p_ar_hc_rmsnorm_desc_t)) return -1;
     if (!d->local_in || !d->hyper_io || !d->inj) return -1;
-    if (d->T <= 0 || d->H <= 0 || d->H > 4096 || (d->H & 63) != 0) return -1;
+    if (d->T <= 0 || d->T > (INT_MAX / 4) || d->H <= 0 || d->H > 4096 || (d->H & 63) != 0) return -1;
     if (d->world_size <= 0 || d->world_size > 16 || d->rank < 0 || d->rank >= d->world_size) return -1;
     if (d->world_size > 1 && (!d->peer_ptrs || !d->epoch_buf)) return -1;
+    int64_t num_elems = static_cast<int64_t>(d->T) * static_cast<int64_t>(d->H);
+    if (num_elems > INT_MAX) return -1;
+    if (d->world_size > 1 &&
+        static_cast<int64_t>(d->world_size) * num_elems * 2LL > kP2pDataSlotBytes) {
+        return -1;
+    }
 
     auto st = reinterpret_cast<aclrtStream>(stream);
     void* in_m    = const_cast<void*>(d->local_in);
@@ -898,13 +913,13 @@ int32_t rawops_p2p_ar_hc_rmsnorm(const rawops_p2p_ar_hc_rmsnorm_desc_t* d, void*
     void* w_m     = do_norm ? const_cast<void*>(d->next_w) : nullptr;
     void* nh_m    = do_norm ? d->next_h_norm : nullptr;
 
+    aclError err = ACL_SUCCESS;
     if (d->world_size > 1) {
         static int32_t s_max_ch = []() {
             const char* env = std::getenv("RAWOPS_P2P_MAX_CH");
             return env ? std::atoi(env) : 4;
         }();
         int32_t ch = 1;
-        int32_t num_elems = d->T * d->H;
         if (d->world_size <= 8 && s_max_ch > 1 && (num_elems & 15) == 0) {
             if (num_elems >= 81920 && s_max_ch >= 4) {
                 ch = 4;
@@ -912,18 +927,19 @@ int32_t rawops_p2p_ar_hc_rmsnorm(const rawops_p2p_ar_hc_rmsnorm_desc_t* d, void*
                 ch = 2;
             }
         }
-        ACLRT_LAUNCH_KERNEL(raw_910c_p2p_ar_push_sync)(
+        err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_p2p_ar_push_sync)(
             static_cast<uint32_t>(d->world_size * ch), st,
-            in_m, p_m, ep_m, d->T, d->H, d->rank, d->world_size);
+            in_m, p_m, ep_m, d->T, d->H, d->rank, d->world_size));
+        if (err != ACL_SUCCESS) return -1;
     }
-    int32_t aiv_cap = (d->max_aiv > 0) ? d->max_aiv : 48;
-    int32_t tasks = d->T * 4;
+    int64_t aiv_cap = (d->max_aiv > 0) ? d->max_aiv : 48;
+    int64_t tasks = static_cast<int64_t>(d->T) * 4LL;
     uint32_t p2_grid = static_cast<uint32_t>(tasks < aiv_cap ? tasks : aiv_cap);
-    ACLRT_LAUNCH_KERNEL(raw_910c_p2p_ar_reduce_hc_rmsnorm)(
+    err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_p2p_ar_reduce_hc_rmsnorm)(
         p2_grid, st,
         in_m, p_m, ep_m, h_m, inj_m, w_m, nh_m,
-        d->T, d->H, d->rank, d->world_size, d->eps);
-    return 0;
+        d->T, d->H, d->rank, d->world_size, d->eps));
+    return (err == ACL_SUCCESS) ? 0 : -1;
 }
 
 }  // extern "C"

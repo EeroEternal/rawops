@@ -56,7 +56,7 @@ extern "C" __global__ __aicore__ void raw_910c_aiv_moe_route_quant_zz(
     int32_t v_id = static_cast<int32_t>(AscendC::GetBlockIdx());
     int32_t v_num = static_cast<int32_t>(AscendC::GetBlockNum());
     if (T <= 0 || T > RAW_MOE_MAX_T || E_loc <= 0 || E_loc > RAW_MOE_MAX_E_LOC ||
-        top_k <= 0 || top_k > RAW_MOE_MAX_TOPK) {
+        top_k <= 0 || top_k > RAW_MOE_MAX_TOPK || T * top_k > RAW_MOE_MAX_HITS) {
         return;
     }
 

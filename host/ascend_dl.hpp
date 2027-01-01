@@ -155,6 +155,7 @@ struct RawOpsLib {
     void* handle = nullptr;
 
     int32_t (*get_info)(rawops_info_t*) = nullptr;
+    int32_t (*abi_version_910c)(void) = nullptr;
     int32_t (*probe)(const rawops_probe_desc_t*, void*) = nullptr;
     int32_t (*gemm_bf16)(const rawops_gemm_bf16_desc_t*, void*) = nullptr;
     int32_t (*hc_down_act)(const rawops_hc_down_desc_t*, void*) = nullptr;
@@ -186,8 +187,12 @@ struct RawOpsLib {
     int32_t (*q4_tp_sample_prep)(const rawops_q4_tp_sample_prep_desc_t*, void*) = nullptr;
 
     bool has_qwen4() const {
-        return q4_bf16_nd_to_nz && q4_quant_pack_w8a8_nz && q4_embed_hc_expand &&
-               q4_grouped_rmsnorm && q4_ple_ngram_lookup && q4_gdn_recurrence &&
+        return get_info && gemm_bf16 && hc_down_act && moe_w8a8 && p2p_ar_hc_rmsnorm &&
+               q4_bf16_nd_to_nz && q4_quant_pack_w8a8_nz && q4_embed_hc_expand &&
+               q4_gather_rows_bf16 && q4_device_tokens && q4_grouped_rmsnorm &&
+               q4_hc_down_act_vec && q4_hc_up_mix_mean && q4_p2p_ar_bf16 &&
+               q4_ple_ngram_lookup && q4_ple_gate_norm && q4_ple_dilated_conv1d_add &&
+               q4_gdn_conv1d && q4_gdn_recurrence && q4_qsa_prologue &&
                q4_qsa_paged_gqa && q4_router_topk_shared && q4_tp_top2_argmax;
     }
 
@@ -199,6 +204,7 @@ struct RawOpsLib {
             return false;
         }
         bool ok = AscendRT::load_sym(handle, "rawops_get_info", get_info, true);
+        AscendRT::load_sym(handle, "rawops_910c_abi_version", abi_version_910c, false);
         AscendRT::load_sym(handle, "rawops_probe", probe, false);
         AscendRT::load_sym(handle, "rawops_gemm_bf16", gemm_bf16, false);
         AscendRT::load_sym(handle, "rawops_hc_down_act", hc_down_act, false);

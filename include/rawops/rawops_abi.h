@@ -165,6 +165,11 @@ typedef struct rawops_p2p_ar_hc_rmsnorm_desc_t {
     int32_t     max_aiv;
 } rawops_p2p_ar_hc_rmsnorm_desc_t;
 
+// Constraints:
+//   - rawops_moe_w8a8: 1 <= T <= 128, 1 <= top_k <= 16, T * top_k <= 1024, 1 <= E_loc <= 128;
+//     when RAWOPS_MOE_HAS_SHARED is set, both shared_partial and shared_gate must be non-null.
+//   - rawops_p2p_ar_hc_rmsnorm: when world_size > 1, world_size * T * H * 2 <= 8 MiB (P2P slot);
+//     T <= INT32_MAX / 4, H <= 4096, (H % 64) == 0.
 // Unified C-ABI v5 entry points (all <= 2 pointer args, ftlc -fdlopen compatible)
 int32_t rawops_get_info(rawops_info_t* out);
 int32_t rawops_probe(const rawops_probe_desc_t* desc, void* stream);

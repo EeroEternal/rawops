@@ -931,11 +931,57 @@ public:
             enable_gdn_fused = false;
         }
 
+        if (world_size <= 0 || world_size > 16 || rank < 0 || rank >= world_size) {
+            std::fprintf(stderr, "[qwen4_engine] FATAL invalid rank=%d world_size=%d\n", rank, world_size);
+            return false;
+        }
+        if (max_seqs <= 0 || max_step_tokens <= 0 || max_pages_per_seq <= 0) {
+            std::fprintf(stderr, "[qwen4_engine][rank=%d] FATAL invalid SHM sizes max_seqs=%d max_step_tokens=%d max_pages=%d\n",
+                         rank, max_seqs, max_step_tokens, max_pages_per_seq);
+            return false;
+        }
         if (page_block_tokens != 16) {
             std::fprintf(stderr, "[qwen4_engine] FATAL requires page_block_tokens=16 (got %d)\n", page_block_tokens);
             return false;
         }
         if (!cfg.load_from_dir(model_dir)) return false;
+
+        // Validate model & TP/EP geometry BEFORE any integer division or kernel launch
+        if (cfg.hidden_size <= 0 || cfg.hidden_size > 4096 || (cfg.hidden_size % 256) != 0 ||
+            cfg.num_hidden_layers <= 0 || cfg.head_dim <= 0 || cfg.vocab_size <= 0 ||
+            cfg.indexer_compress_ratio <= 0) {
+            std::fprintf(stderr, "[qwen4_engine][rank=%d] FATAL unsupported model geometry H=%d L=%d head_dim=%d vocab=%d\n",
+                         rank, cfg.hidden_size, cfg.num_hidden_layers, cfg.head_dim, cfg.vocab_size);
+            return false;
+        }
+        if (cfg.num_attention_heads <= 0 || (cfg.num_attention_heads % world_size) != 0 ||
+            cfg.num_key_value_heads <= 0 ||
+            ((cfg.num_key_value_heads % world_size) != 0 && (world_size % cfg.num_key_value_heads) != 0) ||
+            cfg.linear_num_key_heads <= 0 || (cfg.linear_num_key_heads % world_size) != 0 ||
+            cfg.linear_num_value_heads <= 0 || (cfg.linear_num_value_heads % world_size) != 0 ||
+            cfg.shared_expert_intermediate_size <= 0 || (cfg.shared_expert_intermediate_size % world_size) != 0 ||
+            (cfg.vocab_size % world_size) != 0 || (cfg.vocab_size / world_size) < 16) {
+            std::fprintf(stderr, "[qwen4_engine][rank=%d] FATAL unsupported TP=%d sharding for model heads/vocab\n",
+                         rank, world_size);
+            return false;
+        }
+        if (cfg.num_experts <= 0 || (cfg.num_experts % world_size) != 0 ||
+            (cfg.num_experts / world_size) > 128 ||
+            cfg.num_experts_per_tok <= 0 || cfg.num_experts_per_tok > 16 ||
+            static_cast<int64_t>(MOE_CHUNK) * cfg.num_experts_per_tok > 1024 ||
+            cfg.moe_intermediate_size <= 0 || cfg.moe_intermediate_size > 1024 ||
+            (cfg.moe_intermediate_size % 128) != 0) {
+            std::fprintf(stderr, "[qwen4_engine][rank=%d] FATAL unsupported EP=%d MoE config (E=%d -> E_loc=%d, top_k=%d, I=%d)\n",
+                         rank, world_size, cfg.num_experts,
+                         (world_size > 0 ? cfg.num_experts / world_size : -1),
+                         cfg.num_experts_per_tok, cfg.moe_intermediate_size);
+            return false;
+        }
+        if (static_cast<int64_t>(world_size) * P2P_CHUNK * cfg.hidden_size * 2LL > 8LL * 1024 * 1024) {
+            std::fprintf(stderr, "[qwen4_engine][rank=%d] FATAL P2P_CHUNK=%d exceeds 8MiB P2P slot for world=%d H=%d\n",
+                         rank, P2P_CHUNK, world_size, cfg.hidden_size);
+            return false;
+        }
 
         // Derive TP/EP geometry
         n_q_local = cfg.num_attention_heads / world_size;
@@ -970,8 +1016,21 @@ public:
         if (!ops.load(lib_path)) return false;
         info.struct_size = sizeof(info);
         if (ops.get_info(&info) != 0) return false;
+        constexpr uint64_t kReqCaps =
+            RAWOPS_CAP_GEMM_NZ | RAWOPS_CAP_HC_DOWN | RAWOPS_CAP_MOE_W8A8 | RAWOPS_CAP_P2P_AR_HC_RMSNORM;
+        if (info.abi_version < RAWOPS_ABI_VERSION || (info.capabilities & kReqCaps) != kReqCaps) {
+            std::fprintf(stderr, "[qwen4_engine][rank=%d] FATAL incompatible rawops ABI=%u caps=0x%llx (need ABI>=%u caps=0x%llx)\n",
+                         rank, info.abi_version, static_cast<unsigned long long>(info.capabilities),
+                         static_cast<unsigned>(RAWOPS_ABI_VERSION), static_cast<unsigned long long>(kReqCaps));
+            return false;
+        }
+        if (ops.abi_version_910c && ops.abi_version_910c() < 5) {
+            std::fprintf(stderr, "[qwen4_engine][rank=%d] FATAL rawops_910c ABI=%d < 5\n",
+                         rank, ops.abi_version_910c());
+            return false;
+        }
         if (!ops.has_qwen4()) {
-            std::fprintf(stderr, "[qwen4_engine][rank=%d] FATAL library %s missing rawops_q4_* symbols!\n",
+            std::fprintf(stderr, "[qwen4_engine][rank=%d] FATAL library %s missing required rawops/rawops_q4_* symbols!\n",
                          rank, lib_path);
             return false;
         }
@@ -1394,8 +1453,15 @@ public:
     }
 
     // ========================================================================
-    // Device Launch Primitives
+    // Device Launch Primitives (strict return-code checking on every op)
     // ========================================================================
+    inline void q4_op_check(int32_t rc, const char* what) const {
+        if (rc != 0) {
+            std::fprintf(stderr, "[qwen4_engine][rank=%d] FATAL %s failed rc=%d\n", rank, what, rc);
+            std::exit(2);
+        }
+    }
+
     void emit_gemm_nz_nt(const void* a, const void* b_nz, void* c, int32_t M, int32_t N, int32_t K) {
         rawops_gemm_bf16_desc_t d{};
         d.struct_size = sizeof(d);
@@ -1407,7 +1473,7 @@ public:
         d.N = N;
         d.K = K;
         d.max_aic = static_cast<int32_t>(info.aic_cores);
-        ops.gemm_bf16(&d, stream);
+        q4_op_check(ops.gemm_bf16(&d, stream), "gemm_bf16");
     }
 
     void emit_hc_pre_mix(const void* h_norm, const HcWeights& hc, int32_t rows) {
@@ -1429,7 +1495,7 @@ public:
             hd.K = hc_h;
             hd.hc_low = hc_l;
             hd.max_aic = static_cast<int32_t>(info.aic_cores);
-            ops.hc_down_act(&hd, stream);
+            q4_op_check(ops.hc_down_act(&hd, stream), "hc_down_act");
         } else {
             rawops_gemm_bf16_desc_t gd{};
             gd.struct_size = sizeof(gd);
@@ -1441,7 +1507,7 @@ public:
             gd.N = hc.down_n;
             gd.K = hc_h;
             gd.max_aic = static_cast<int32_t>(info.aic_cores);
-            ops.gemm_bf16(&gd, stream);
+            q4_op_check(ops.gemm_bf16(&gd, stream), "hc_down gemm_bf16");
 
             rawops_q4_hc_down_vec_desc_t vd{};
             vd.struct_size = sizeof(vd);
@@ -1452,7 +1518,7 @@ public:
             vd.stride = hc.down_n;
             vd.hc_low = hc_l;
             vd.max_aiv = static_cast<int32_t>(info.aiv_cores);
-            ops.q4_hc_down_act_vec(&vd, stream);
+            q4_op_check(ops.q4_hc_down_act_vec(&vd, stream), "q4_hc_down_act_vec");
         }
 
         emit_gemm_nz_nt(hc_low_buf, hc.w_up_nz, hc_up_buf, rows, hc_h, hc_l);
@@ -1465,7 +1531,7 @@ public:
         ud.num_rows = rows;
         ud.H = cfg.hidden_size;
         ud.max_aiv = static_cast<int32_t>(info.aiv_cores);
-        ops.q4_hc_up_mix_mean(&ud, stream);
+        q4_op_check(ops.q4_hc_up_mix_mean(&ud, stream), "q4_hc_up_mix_mean");
     }
 
     void emit_p2p_ar_hc_rmsnorm(
@@ -1497,7 +1563,7 @@ public:
             p.world_size = world_size;
             p.eps = cfg.rms_norm_eps;
             p.max_aiv = static_cast<int32_t>(info.aiv_cores);
-            ops.p2p_ar_hc_rmsnorm(&p, stream);
+            q4_op_check(ops.p2p_ar_hc_rmsnorm(&p, stream), "p2p_ar_hc_rmsnorm");
         }
     }
 
@@ -1516,7 +1582,7 @@ public:
             d.rank = rank;
             d.world_size = world_size;
             d.max_aiv = static_cast<int32_t>(info.aiv_cores);
-            ops.q4_p2p_ar_bf16(&d, stream);
+            q4_op_check(ops.q4_p2p_ar_bf16(&d, stream), "q4_p2p_ar_bf16");
         }
     }
 
@@ -1573,7 +1639,7 @@ public:
             ed.H = H;
             ed.vocab_size = cfg.vocab_size;
             ed.max_aiv = static_cast<int32_t>(info.aiv_cores);
-            ops.q4_embed_hc_expand(&ed, stream);
+            q4_op_check(ops.q4_embed_hc_expand(&ed, stream), "q4_embed_hc_expand");
         }
 
         // 2. Initial GroupedGemmaRMSNorm for Layer 0 attn_hc
@@ -1587,7 +1653,7 @@ public:
             nd.H = H;
             nd.eps = cfg.rms_norm_eps;
             nd.max_aiv = static_cast<int32_t>(info.aiv_cores);
-            ops.q4_grouped_rmsnorm(&nd, stream);
+            q4_op_check(ops.q4_grouped_rmsnorm(&nd, stream), "q4_grouped_rmsnorm(init)");
         }
 
         // 3. 48-layer loop
@@ -1617,7 +1683,7 @@ public:
                 pd.is_decode = is_decode ? 1 : 0;
                 pd.H = H;
                 pd.max_aiv = static_cast<int32_t>(info.aiv_cores);
-                ops.q4_ple_ngram_lookup(&pd, stream);
+                q4_op_check(ops.q4_ple_ngram_lookup(&pd, stream), "q4_ple_ngram_lookup");
 
                 emit_p2p_ar_bf16(ple_emb_buf, ple_ar_buf, rows);
                 emit_gemm_nz_nt(ple_ar_buf, ple.w_key_nz, ple_key_buf, rows, hc_h, H);
@@ -1637,7 +1703,7 @@ public:
                 gd.H = H;
                 gd.eps = cfg.rms_norm_eps;
                 gd.max_aiv = static_cast<int32_t>(info.aiv_cores);
-                ops.q4_ple_gate_norm(&gd, stream);
+                q4_op_check(ops.q4_ple_gate_norm(&gd, stream), "q4_ple_gate_norm");
 
                 rawops_q4_ple_conv_desc_t cd{};
                 cd.struct_size = sizeof(cd);
@@ -1654,7 +1720,7 @@ public:
                 cd.hc_hidden = hc_h;
                 cd.is_decode = is_decode ? 1 : 0;
                 cd.max_aiv = static_cast<int32_t>(info.aiv_cores);
-                ops.q4_ple_dilated_conv1d_add(&cd, stream);
+                q4_op_check(ops.q4_ple_dilated_conv1d_add(&cd, stream), "q4_ple_dilated_conv1d_add");
 
                 {
                     rawops_q4_grouped_rmsnorm_desc_t nd{};
@@ -1666,7 +1732,7 @@ public:
                     nd.H = H;
                     nd.eps = cfg.rms_norm_eps;
                     nd.max_aiv = static_cast<int32_t>(info.aiv_cores);
-                    ops.q4_grouped_rmsnorm(&nd, stream);
+                    q4_op_check(ops.q4_grouped_rmsnorm(&nd, stream), "q4_grouped_rmsnorm(ple)");
                 }
             }
 
@@ -1708,7 +1774,7 @@ public:
                 qpd.eps = cfg.rms_norm_eps;
                 qpd.is_decode = is_decode ? 1 : 0;
                 qpd.max_aiv = static_cast<int32_t>(info.aiv_cores);
-                ops.q4_qsa_prologue(&qpd, stream);
+                q4_op_check(ops.q4_qsa_prologue(&qpd, stream), "q4_qsa_prologue");
 
                 const void* sparse_ptr = nullptr;
                 int32_t sparse_k = 0;
@@ -1730,7 +1796,7 @@ public:
                         sid.max_blks = max_blks;
                         sid.topk_blks = topk_blocks;
                         sid.max_aiv = static_cast<int32_t>(info.aiv_cores);
-                        ops.q4_qsa_sparse_idx(&sid, stream);
+                        q4_op_check(ops.q4_qsa_sparse_idx(&sid, stream), "q4_qsa_sparse_idx");
                     }
                     sparse_ptr = sparse_blks_buf;
                     sparse_k = topk_blocks;
@@ -1757,7 +1823,7 @@ public:
                 gqd.num_splits = qsa_splits;
                 gqd.sm_scale = sm_scale;
                 gqd.max_aiv = static_cast<int32_t>(info.aiv_cores);
-                ops.q4_qsa_paged_gqa(&gqd, stream);
+                q4_op_check(ops.q4_qsa_paged_gqa(&gqd, stream), "q4_qsa_paged_gqa");
 
                 emit_gemm_nz_nt(attn_out_buf, qsa.w_o_nz, attn_partial_buf, rows, H, q_out_local_dim);
             } else {
@@ -1786,7 +1852,7 @@ public:
                     fd.eps = cfg.rms_norm_eps;
                     fd.gate_is_sigmoid = cfg.gate_is_sigmoid ? 1 : 0;
                     fd.max_aiv = static_cast<int32_t>(info.aiv_cores);
-                    ops.q4_gdn_decode_fused(&fd, stream);
+                    q4_op_check(ops.q4_gdn_decode_fused(&fd, stream), "q4_gdn_decode_fused");
                 } else {
                     rawops_q4_gdn_conv_desc_t gcd{};
                     gcd.struct_size = sizeof(gcd);
@@ -1804,7 +1870,7 @@ public:
                     gcd.proj_dim = gdn_proj_dim_pad;
                     gcd.is_decode = is_decode ? 1 : 0;
                     gcd.max_aiv = static_cast<int32_t>(info.aiv_cores);
-                    ops.q4_gdn_conv1d(&gcd, stream);
+                    q4_op_check(ops.q4_gdn_conv1d(&gcd, stream), "q4_gdn_conv1d");
 
                     rawops_q4_gdn_rec_desc_t grd{};
                     grd.struct_size = sizeof(grd);
@@ -1830,7 +1896,7 @@ public:
                     grd.is_decode = is_decode ? 1 : 0;
                     grd.v_splits = choose_gdn_v_splits(num_seqs, is_decode);
                     grd.max_aiv = static_cast<int32_t>(info.aiv_cores);
-                    ops.q4_gdn_recurrence(&grd, stream);
+                    q4_op_check(ops.q4_gdn_recurrence(&grd, stream), "q4_gdn_recurrence");
                 }
 
                 emit_gemm_nz_nt(gdn_out_buf, gdn.w_out_nz, attn_partial_buf, rows, H, n_v_local * cfg.linear_value_head_dim);
@@ -1860,7 +1926,7 @@ public:
                 rd.sh_inter = sh_inter_local;
                 rd.row_stride = moe_rs_dim_pad;
                 rd.max_aiv = static_cast<int32_t>(info.aiv_cores);
-                ops.q4_router_topk_shared(&rd, stream);
+                q4_op_check(ops.q4_router_topk_shared(&rd, stream), "q4_router_topk_shared");
             }
 
             emit_gemm_nz_nt(moe_shared_act, moe.w_shared_down_nz, attn_partial_buf, rows, H, sh_inter_local);
@@ -1899,7 +1965,7 @@ public:
                 md.top_k = cfg.num_experts_per_tok;
                 md.max_slots = MOE_MAX_SLOTS;
                 md.max_aic = static_cast<int32_t>(info.aic_cores);
-                ops.moe_w8a8(&md, stream);
+                q4_op_check(ops.moe_w8a8(&md, stream), "moe_w8a8");
             }
 
             // P2P AllReduce + MLP HC combine + next layer's Attn HC norm (skip norm before PLE layer!)
@@ -1939,7 +2005,7 @@ public:
         td.rank = rank;
         td.world_size = world_size;
         td.max_aiv = static_cast<int32_t>(info.aiv_cores);
-        ops.q4_tp_top2_argmax(&td, stream);
+        q4_op_check(ops.q4_tp_top2_argmax(&td, stream), "q4_tp_top2_argmax");
     }
 
     // Lightweight POSIX /dev/shm inter-rank barrier (used only during init & ACLGraph capture)
@@ -2214,7 +2280,7 @@ public:
         sp.rank = rank;
         sp.world_size = world_size;
         sp.max_aiv = static_cast<int32_t>(info.aiv_cores);
-        ops.q4_tp_sample_prep(&sp, stream);
+        q4_op_check(ops.q4_tp_sample_prep(&sp, stream), "q4_tp_sample_prep");
 
         size_t g_bytes = static_cast<size_t>(num_out) * world_size * RAWOPS_Q4_SAMPLE_PACK_WORDS * 4;
         if (rt.aclrtMemcpyAsync) {
@@ -2471,7 +2537,7 @@ public:
                 dt.num_seqs = num_seqs;
                 dt.bucket = bucket;
                 dt.mode = 0;
-                ops.q4_device_tokens(&dt, stream);
+                q4_op_check(ops.q4_device_tokens(&dt, stream), "q4_device_tokens(read)");
             } else {
                 h2d(token_ids_npu, h_tokens, static_cast<size_t>(bucket) * 8);
             }
@@ -2493,7 +2559,7 @@ public:
                 dt.num_seqs = num_seqs;
                 dt.bucket = num_seqs;
                 dt.mode = 1;
-                ops.q4_device_tokens(&dt, stream);
+                q4_op_check(ops.q4_device_tokens(&dt, stream), "q4_device_tokens(write)");
             }
         } else {
             // ---- Eager Prefill / Mixed / Large-Batch Decode Path ----
@@ -2563,7 +2629,7 @@ public:
                 dt.num_seqs = num_seqs;
                 dt.bucket = num_seqs;
                 dt.mode = 0;
-                ops.q4_device_tokens(&dt, stream);
+                q4_op_check(ops.q4_device_tokens(&dt, stream), "q4_device_tokens(eager read)");
             } else {
                 h2d(token_ids_npu, h_tokens, static_cast<size_t>(total_tokens) * 8);
             }
@@ -2581,7 +2647,7 @@ public:
                     gd.num_out = num_sample;
                     gd.D = cfg.hidden_size;
                     gd.max_aiv = static_cast<int32_t>(info.aiv_cores);
-                    ops.q4_gather_rows_bf16(&gd, stream);
+                    q4_op_check(ops.q4_gather_rows_bf16(&gd, stream), "q4_gather_rows_bf16");
                     samp_h = sample_h_buf;
                 }
                 if (need_stochastic) {
@@ -2600,7 +2666,7 @@ public:
                 dt.num_seqs = num_sample;
                 dt.bucket = num_sample;
                 dt.mode = 1;
-                ops.q4_device_tokens(&dt, stream);
+                q4_op_check(ops.q4_device_tokens(&dt, stream), "q4_device_tokens(eager write)");
             }
         }
 

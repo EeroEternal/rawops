@@ -20,6 +20,7 @@
 #include "aclrtlaunch_raw_950_p2p_ar_push_sync.h"
 #include "aclrtlaunch_raw_950_p2p_ar_reduce_hc_rmsnorm.h"
 
+#include <climits>
 #include <cstring>
 
 namespace {
@@ -125,11 +126,18 @@ int32_t rawops_hc_down_act(const rawops_hc_down_desc_t*, void*) { return -99; }
 int32_t rawops_moe_w8a8(const rawops_moe_w8a8_desc_t*, void*) { return -99; }
 
 int32_t rawops_p2p_ar_hc_rmsnorm(const rawops_p2p_ar_hc_rmsnorm_desc_t* d, void* stream) {
+    constexpr int64_t kP2pDataSlotBytes = 8LL * 1024 * 1024;
     if (!d || d->struct_size < sizeof(rawops_p2p_ar_hc_rmsnorm_desc_t)) return -1;
     if (!d->local_in || !d->hyper_io || !d->inj) return -1;
-    if (d->T <= 0 || d->H <= 0 || d->H > 4096 || (d->H & 63) != 0) return -1;
+    if (d->T <= 0 || d->T > (INT_MAX / 4) || d->H <= 0 || d->H > 4096 || (d->H & 63) != 0) return -1;
     if (d->world_size <= 0 || d->world_size > 16 || d->rank < 0 || d->rank >= d->world_size) return -1;
     if (d->world_size > 1 && (!d->peer_ptrs || !d->epoch_buf)) return -1;
+    int64_t num_elems = static_cast<int64_t>(d->T) * static_cast<int64_t>(d->H);
+    if (num_elems > INT_MAX) return -1;
+    if (d->world_size > 1 &&
+        static_cast<int64_t>(d->world_size) * num_elems * 2LL > kP2pDataSlotBytes) {
+        return -1;
+    }
 
     auto st = reinterpret_cast<aclrtStream>(stream);
     void* in_m    = const_cast<void*>(d->local_in);
@@ -141,19 +149,21 @@ int32_t rawops_p2p_ar_hc_rmsnorm(const rawops_p2p_ar_hc_rmsnorm_desc_t* d, void*
     void* w_m     = do_norm ? const_cast<void*>(d->next_w) : nullptr;
     void* nh_m    = do_norm ? d->next_h_norm : nullptr;
 
+    aclError err = ACL_SUCCESS;
     if (d->world_size > 1) {
-        ACLRT_LAUNCH_KERNEL(raw_950_p2p_ar_push_sync)(
+        err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_950_p2p_ar_push_sync)(
             static_cast<uint32_t>(d->world_size), st,
-            in_m, p_m, ep_m, d->T, d->H, d->rank, d->world_size);
+            in_m, p_m, ep_m, d->T, d->H, d->rank, d->world_size));
+        if (err != ACL_SUCCESS) return -1;
     }
-    int32_t aiv_cap = (d->max_aiv > 0) ? d->max_aiv : 56;
-    int32_t tasks = d->T * 4;
+    int64_t aiv_cap = (d->max_aiv > 0) ? d->max_aiv : 56;
+    int64_t tasks = static_cast<int64_t>(d->T) * 4LL;
     uint32_t p2_grid = static_cast<uint32_t>(tasks < aiv_cap ? tasks : aiv_cap);
-    ACLRT_LAUNCH_KERNEL(raw_950_p2p_ar_reduce_hc_rmsnorm)(
+    err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_950_p2p_ar_reduce_hc_rmsnorm)(
         p2_grid, st,
         in_m, p_m, ep_m, h_m, inj_m, w_m, nh_m,
-        d->T, d->H, d->rank, d->world_size, d->eps);
-    return 0;
+        d->T, d->H, d->rank, d->world_size, d->eps));
+    return (err == ACL_SUCCESS) ? 0 : -1;
 }
 
 }  // extern "C"

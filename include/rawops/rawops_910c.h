@@ -126,8 +126,9 @@ int32_t rawops_910c_release_device_scratch(void);
 // Directly consumes pack_cube_w8a8_nz weights (w13_nz, w2_nz) and writes local BF16 out [T, H]
 // including optional fused (+ shared_partial * shared_gate).
 // Supported decode/verify regime:
-//   1 <= T <= 128, 1 <= top_k <= 16, 1 <= E_loc <= 128,
+//   1 <= T <= 128, 1 <= top_k <= 16, T * top_k <= 1024, 1 <= E_loc <= 128,
 //   H % 256 == 0 (H <= 4096), I % 128 == 0, (2*I) % 256 == 0, I <= 1024, max_slots >= 256.
+//   When has_shared != 0, both shared_partial and shared_gate must be non-null.
 int32_t rawops_910c_moe_w8a8(
     const void* x,
     const void* topk_ids,

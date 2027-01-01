@@ -184,21 +184,30 @@ int32_t rawops_q4_hc_combine_rmsnorm(const rawops_q4_hc_combine_desc_t* d, void*
 }
 
 int32_t rawops_q4_p2p_ar_bf16(const rawops_q4_p2p_ar_bf16_desc_t* d, void* stream) {
+    constexpr int64_t kP2pDataSlotBytes = 8LL * 1024 * 1024;
     if (!d || d->struct_size < sizeof(*d) || !d->local_in || !d->out_bf16) return -1;
     if (d->T <= 0 || d->H <= 0) return 0;
-    auto st = reinterpret_cast<aclrtStream>(stream);
+    if (d->world_size <= 0 || d->world_size > 16 || d->rank < 0 || d->rank >= d->world_size) return -1;
+    if (d->H > 4096 || (d->H & 15) != 0) return -1;
+    int64_t num_elems = static_cast<int64_t>(d->T) * static_cast<int64_t>(d->H);
     if (d->world_size > 1) {
         if (!d->peer_ptrs || !d->epoch_buf) return -1;
-        ACLRT_LAUNCH_KERNEL(raw_910c_p2p_ar_push_sync)(
+        if (static_cast<int64_t>(d->world_size) * num_elems * 2LL > kP2pDataSlotBytes) return -1;
+    }
+    auto st = reinterpret_cast<aclrtStream>(stream);
+    aclError err = ACL_SUCCESS;
+    if (d->world_size > 1) {
+        err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_p2p_ar_push_sync)(
             static_cast<uint32_t>(d->world_size), st,
             mut(d->local_in), mut(d->peer_ptrs), d->epoch_buf,
-            d->T, d->H, d->rank, d->world_size);
+            d->T, d->H, d->rank, d->world_size));
+        if (err != ACL_SUCCESS) return -1;
     }
     uint32_t bd = q4_clamp_aiv(d->T, d->max_aiv);
-    ACLRT_LAUNCH_KERNEL(raw_910c_q4_p2p_ar_reduce_bf16)(
+    err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_q4_p2p_ar_reduce_bf16)(
         bd, st, mut(d->local_in), mut(d->peer_ptrs), d->epoch_buf, d->out_bf16,
-        d->T, d->H, d->rank, d->world_size);
-    return 0;
+        d->T, d->H, d->rank, d->world_size));
+    return (err == ACL_SUCCESS) ? 0 : -1;
 }
 
 int32_t rawops_q4_ple_ngram_lookup(const rawops_q4_ple_ngram_desc_t* d, void* stream) {
@@ -464,27 +473,36 @@ int32_t rawops_q4_router_topk_shared(const rawops_q4_router_desc_t* d, void* str
 }
 
 int32_t rawops_q4_tp_top2_argmax(const rawops_q4_tp_top2_desc_t* d, void* stream) {
+    constexpr int64_t kP2pDataSlotBytes = 8LL * 1024 * 1024;
     if (!d || d->struct_size < sizeof(*d)) return -1;
     if (!d->local_logits_bf16 || !d->local_pack_buf || !d->out_tokens_i32 || !d->out_logprobs_u32) return -1;
     if (d->T <= 0 || d->vocab_per_rank < 16) return -1;
-    auto st = reinterpret_cast<aclrtStream>(stream);
-    uint32_t bd = q4_clamp_aiv(d->T, d->max_aiv);
-    ACLRT_LAUNCH_KERNEL(raw_910c_q4_bf16_top2_pack)(
-        bd, st, mut(d->local_logits_bf16), d->local_pack_buf,
-        d->T, d->vocab_per_rank, d->rank * d->vocab_per_rank);
+    if (d->world_size <= 0 || d->world_size > 16 || d->rank < 0 || d->rank >= d->world_size) return -1;
     if (d->world_size > 1) {
         if (!d->peer_ptrs || !d->epoch_buf) return -1;
+        if (static_cast<int64_t>(d->world_size) * static_cast<int64_t>(d->T) * 16LL * 2LL > kP2pDataSlotBytes) {
+            return -1;
+        }
+    }
+    auto st = reinterpret_cast<aclrtStream>(stream);
+    uint32_t bd = q4_clamp_aiv(d->T, d->max_aiv);
+    aclError err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_q4_bf16_top2_pack)(
+        bd, st, mut(d->local_logits_bf16), d->local_pack_buf,
+        d->T, d->vocab_per_rank, d->rank * d->vocab_per_rank));
+    if (err != ACL_SUCCESS) return -1;
+    if (d->world_size > 1) {
         // Each row is 8 int32 = 32 bytes = 16 BF16 elements (matches raw_910c_p2p_ar_push_sync H=16)
-        ACLRT_LAUNCH_KERNEL(raw_910c_p2p_ar_push_sync)(
+        err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_p2p_ar_push_sync)(
             static_cast<uint32_t>(d->world_size), st,
             d->local_pack_buf, mut(d->peer_ptrs), d->epoch_buf,
-            d->T, 16, d->rank, d->world_size);
+            d->T, 16, d->rank, d->world_size));
+        if (err != ACL_SUCCESS) return -1;
     }
-    ACLRT_LAUNCH_KERNEL(raw_910c_q4_tp_top2_reduce)(
+    err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_q4_tp_top2_reduce)(
         bd, st, d->local_pack_buf, mut(d->peer_ptrs), d->epoch_buf,
         d->out_tokens_i32, d->out_logprobs_u32,
-        d->T, d->rank, d->world_size);
-    return 0;
+        d->T, d->rank, d->world_size));
+    return (err == ACL_SUCCESS) ? 0 : -1;
 }
 
 int32_t rawops_q4_qsa_sparse_idx(const rawops_q4_qsa_sparse_idx_desc_t* d, void* stream) {
@@ -507,33 +525,43 @@ int32_t rawops_q4_qsa_sparse_idx(const rawops_q4_qsa_sparse_idx_desc_t* d, void*
 }
 
 int32_t rawops_q4_tp_sample_prep(const rawops_q4_tp_sample_prep_desc_t* d, void* stream) {
+    constexpr int64_t kP2pDataSlotBytes = 8LL * 1024 * 1024;
     if (!d || d->struct_size < sizeof(*d)) return -1;
     if (!d->local_logits_bf16 || !d->temps_f32 || !d->local_pack_buf || !d->gathered_out_buf) return -1;
-    if (d->T <= 0 || d->vocab_per_rank < 16 || d->world_size <= 0) return -1;
+    if (d->T <= 0 || d->vocab_per_rank < 16) return -1;
+    if (d->world_size <= 0 || d->world_size > 16 || d->rank < 0 || d->rank >= d->world_size) return -1;
+    if (d->world_size > 1) {
+        if (!d->peer_ptrs || !d->epoch_buf) return -1;
+        if (static_cast<int64_t>(d->world_size) * static_cast<int64_t>(d->T) *
+                static_cast<int64_t>(RAWOPS_Q4_SAMPLE_PACK_WORDS) * 4LL > kP2pDataSlotBytes) {
+            return -1;
+        }
+    }
     auto st = reinterpret_cast<aclrtStream>(stream);
     uint32_t bd_loc = q4_clamp_aiv(d->T, d->max_aiv);
-    ACLRT_LAUNCH_KERNEL(raw_910c_q4_local_sample_topk128)(
+    aclError err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_q4_local_sample_topk128)(
         bd_loc, st,
         mut(d->local_logits_bf16), mut(d->temps_f32),
         mut(d->pen_cols_i32), mut(d->pen_vals_f32), mut(d->pen_cnt_i32),
         mut(d->mask_flags_u8), mut(d->mask_bits_u32),
         d->local_pack_buf,
         d->T, d->vocab_per_rank, d->rank * d->vocab_per_rank,
-        d->max_pen, d->mask_stride_words, static_cast<int32_t>(d->flags));
+        d->max_pen, d->mask_stride_words, static_cast<int32_t>(d->flags)));
+    if (err != ACL_SUCCESS) return -1;
     if (d->world_size > 1) {
-        if (!d->peer_ptrs || !d->epoch_buf) return -1;
         // RAWOPS_Q4_SAMPLE_PACK_WORDS = 264 int32 = 1056 bytes = 528 BF16 elements
-        ACLRT_LAUNCH_KERNEL(raw_910c_p2p_ar_push_sync)(
+        err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_p2p_ar_push_sync)(
             static_cast<uint32_t>(d->world_size), st,
             d->local_pack_buf, mut(d->peer_ptrs), d->epoch_buf,
-            d->T, RAWOPS_Q4_SAMPLE_PACK_WORDS * 2, d->rank, d->world_size);
+            d->T, RAWOPS_Q4_SAMPLE_PACK_WORDS * 2, d->rank, d->world_size));
+        if (err != ACL_SUCCESS) return -1;
     }
     uint32_t bd_g = q4_clamp_aiv(static_cast<int64_t>(d->T) * d->world_size, d->max_aiv);
-    ACLRT_LAUNCH_KERNEL(raw_910c_q4_p2p_gather_sample_pack)(
+    err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_q4_p2p_gather_sample_pack)(
         bd_g, st,
         d->local_pack_buf, mut(d->peer_ptrs), d->epoch_buf, d->gathered_out_buf,
-        d->T, RAWOPS_Q4_SAMPLE_PACK_WORDS, d->rank, d->world_size);
-    return 0;
+        d->T, RAWOPS_Q4_SAMPLE_PACK_WORDS, d->rank, d->world_size));
+    return (err == ACL_SUCCESS) ? 0 : -1;
 }
 
 }  // extern "C"

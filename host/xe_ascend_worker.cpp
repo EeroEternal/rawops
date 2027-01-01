@@ -569,6 +569,21 @@ int main(int argc, char** argv) {
     ShmClient shm;
     if (!shm.attach(args.shm_name, args.shm_fd)) return 1;
 
+    // Validate rank / world_size BEFORE spawning heartbeat thread (touch_heartbeat indexes by rank!)
+    if (shm.sb.world_size == 0 || shm.sb.world_size > 16 ||
+        args.rank < 0 || static_cast<uint32_t>(args.rank) >= shm.sb.world_size) {
+        std::fprintf(stderr, "[xe_ascend_worker] FATAL invalid rank=%d for world_size=%u\n",
+                     args.rank, shm.sb.world_size);
+        shm.detach();
+        return 1;
+    }
+    if (shm.sb.max_seqs == 0 || shm.sb.max_step_tokens == 0) {
+        std::fprintf(stderr, "[xe_ascend_worker][rank=%d] FATAL invalid SHM geometry max_seqs=%u max_step_tokens=%u\n",
+                     args.rank, shm.sb.max_seqs, shm.sb.max_step_tokens);
+        shm.detach();
+        return 1;
+    }
+
     std::atomic<bool> stop_hb{false};
     std::thread hb_thread([&]() {
         while (!stop_hb.load(std::memory_order_relaxed)) {
