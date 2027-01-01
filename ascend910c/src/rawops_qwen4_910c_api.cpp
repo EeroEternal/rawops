@@ -459,11 +459,18 @@ int32_t rawops_q4_qsa_paged_gqa(const rawops_q4_qsa_gqa_desc_t* d, void* stream)
 int32_t rawops_q4_qsa_paged_gqa_cube(const rawops_q4_qsa_gqa_cube_desc_t* d, void* stream) {
     if (!d || d->struct_size < sizeof(*d)) return -1;
     if ((d->flags & ~RAWOPS_Q4_QSA_CUBE_GROUP_Q) != 0u) return -1;
-    if (d->num_rows < 0 || d->Hq <= 0 || d->Hq > 16) return -1;
+    if (d->num_rows < 0 || d->num_rows > (INT32_MAX - 16) || d->Hq <= 0 || d->Hq > 16) return -1;
     if (d->max_pages <= 0 || d->max_pages > (INT32_MAX / 16)) return -1;
     if (d->num_splits <= 0 || d->num_splits > 64) return -1;
     if (d->max_aic < 0 || d->max_aiv < 0) return -1;
-    if (d->max_sparse_blks < 0 || (d->max_sparse_blks > 0 && !d->sparse_blks_i32)) return -1;
+    if (d->max_sparse_blks < 0 || d->max_sparse_blks > (INT32_MAX - 128) ||
+        (d->max_sparse_blks > 0 && !d->sparse_blks_i32)) {
+        return -1;
+    }
+    if (d->num_splits > 1 &&
+        static_cast<int64_t>(d->num_rows) * static_cast<int64_t>(d->Hq) > static_cast<int64_t>(INT32_MAX - 48)) {
+        return -1;
+    }
     if (d->num_rows == 0) return 0;
     if (!d->q || !d->gate || !d->k_cache || !d->v_cache || !d->block_table_i32 ||
         !d->positions_i32 || !d->tok_to_seq_i32 || !d->out_bf16 || !d->ws) {

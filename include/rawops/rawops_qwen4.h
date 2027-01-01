@@ -350,9 +350,12 @@ typedef struct rawops_q4_qsa_gqa_desc_t {
 
 // 17b. Cube-Accelerated MIX_AIC_1_2 QSA Paged GQA (dense with Q-row grouping + Block-4 sparse + Split-K)
 //      Contract:
-//        - num_rows >= 0 (0 is a no-op after descriptor validation; < 0 returns -1),
-//          1 <= Hq <= 16, 1 <= max_pages <= INT32_MAX/16, 1 <= num_splits <= 64,
+//        - 0 <= num_rows <= INT32_MAX - 16 (0 is a no-op after descriptor validation),
+//          1 <= Hq <= 16, 1 <= max_pages <= INT32_MAX / 16, 1 <= num_splits <= 64,
+//          0 <= max_sparse_blks <= INT32_MAX - 128,
 //          max_aic >= 0 (0 defaults to 24; > 24 clamps to 24), max_aiv >= 0.
+//        - When num_splits > 1, num_rows * Hq <= INT32_MAX - 48 and
+//          ceil(num_rows / q_group) * num_splits <= INT32_MAX.
 //        - flags in {0, RAWOPS_Q4_QSA_CUBE_GROUP_Q}. RAWOPS_Q4_QSA_CUBE_GROUP_Q packs
 //          q_group = 16 / Hq consecutive same-sequence rows per Cube tile ONLY when dense
 //          (sparse_blks_i32 == NULL || max_sparse_blks == 0), num_splits == 1, and Hq <= 8;

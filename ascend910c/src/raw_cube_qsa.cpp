@@ -653,7 +653,7 @@ extern "C" __global__ __aicore__ void raw_910c_mix_qsa_paged_gqa(
                 for (int32_t i = 0; i < chunk_len; ++i) {
                     if (vis[i] > max_vis) max_vis = vis[i];
                 }
-                int32_t n_pages = (max_vis + RAW_QSA_PAGE_TOK - 1) / RAW_QSA_PAGE_TOK;
+                int32_t n_pages = (max_vis + (RAW_QSA_PAGE_TOK - 1)) / RAW_QSA_PAGE_TOK;
                 if (n_pages > max_pages) n_pages = max_pages;
                 int32_t n_blks = (n_pages + 3) / 4;
                 raw_qsa_aic_run_group(
@@ -668,9 +668,9 @@ extern "C" __global__ __aicore__ void raw_910c_mix_qsa_paged_gqa(
                     int32_t vlen = vis[i];
                     if (vlen <= 0) continue;
                     if (!is_sparse) {
-                        int32_t n_pages = (vlen + RAW_QSA_PAGE_TOK - 1) / RAW_QSA_PAGE_TOK;
+                        int32_t n_pages = (vlen + (RAW_QSA_PAGE_TOK - 1)) / RAW_QSA_PAGE_TOK;
                         if (n_pages > max_pages) n_pages = max_pages;
-                        int32_t p_per = (n_pages + num_splits - 1) / num_splits;
+                        int32_t p_per = (n_pages + (num_splits - 1)) / num_splits;
                         int32_t p_beg = sp * p_per;
                         int32_t p_end = p_beg + p_per;
                         if (p_end > n_pages) p_end = n_pages;
@@ -682,7 +682,7 @@ extern "C" __global__ __aicore__ void raw_910c_mix_qsa_paged_gqa(
                             wsSG0, wsSG1, wsPG0, wsPG1, wsOG0, wsOG1, wsKG0, wsKG1, wsVG0, wsVG1,
                             inQQ1, inQP1, inQKV1, inQA2, inQB2, outQCO1);
                     } else {
-                        int32_t sb_per = (max_sparse_blks + num_splits - 1) / num_splits;
+                        int32_t sb_per = (max_sparse_blks + (num_splits - 1)) / num_splits;
                         int32_t sb_beg = sp * sb_per;
                         int32_t sb_end = sb_beg + sb_per;
                         if (sb_end > max_sparse_blks) sb_end = max_sparse_blks;
@@ -797,15 +797,15 @@ extern "C" __global__ __aicore__ void raw_910c_mix_qsa_paged_gqa(
             int32_t n_blks = 0;
             if (max_vis > 0) {
                 if (!is_sparse) {
-                    int32_t n_pages = (max_vis + RAW_QSA_PAGE_TOK - 1) / RAW_QSA_PAGE_TOK;
+                    int32_t n_pages = (max_vis + (RAW_QSA_PAGE_TOK - 1)) / RAW_QSA_PAGE_TOK;
                     if (n_pages > max_pages) n_pages = max_pages;
-                    int32_t p_per = (n_pages + num_splits - 1) / num_splits;
+                    int32_t p_per = (n_pages + (num_splits - 1)) / num_splits;
                     p_beg = sp * p_per;
                     p_end = p_beg + p_per;
                     if (p_end > n_pages) p_end = n_pages;
                     n_blks = (p_end > p_beg) ? ((p_end - p_beg + 3) / 4) : 0;
                 } else {
-                    int32_t sb_per = (max_sparse_blks + num_splits - 1) / num_splits;
+                    int32_t sb_per = (max_sparse_blks + (num_splits - 1)) / num_splits;
                     sb_beg = sp * sb_per;
                     sb_end = sb_beg + sb_per;
                     if (sb_end > max_sparse_blks) sb_end = max_sparse_blks;
@@ -841,7 +841,7 @@ extern "C" __global__ __aicore__ void raw_910c_mix_qsa_paged_gqa(
                 int32_t nxt_tail_v = -1;
 
                 if (is_sparse) {
-                    int32_t n_pages = (max_vis + RAW_QSA_PAGE_TOK - 1) / RAW_QSA_PAGE_TOK;
+                    int32_t n_pages = (max_vis + (RAW_QSA_PAGE_TOK - 1)) / RAW_QSA_PAGE_TOK;
                     int32_t cap_p = (max_pages < BT_CACHE_CAP) ? max_pages : BT_CACHE_CAP;
                     int32_t need_p = (n_pages < cap_p) ? n_pages : cap_p;
                     if (seq_i != bt_loaded_seq || need_p > bt_loaded_pages) {

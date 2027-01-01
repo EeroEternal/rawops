@@ -253,11 +253,24 @@ int main() {
         d.out_bf16 = ctx.d_oc; d.ws = ctx.d_ws; d.ws_bytes = TestCtx::WS_BYTES;
         d.num_rows = 1; d.Hq = 3; d.max_pages = 16; d.num_splits = 1; d.max_aic = 24; d.max_aiv = 48;
 
-        // Task count overflow (num_rows * num_splits > INT32_MAX)
-        d.num_rows = INT32_MAX; d.num_splits = 2;
+        // INT32 upper-bound contract rejections
+        d.num_rows = INT32_MAX - 15;
+        if (rawops_q4_qsa_paged_gqa_cube(&d, ctx.stream) != -1) return 1;
+        d.num_rows = 1; d.max_pages = (INT32_MAX / 16) + 1;
+        if (rawops_q4_qsa_paged_gqa_cube(&d, ctx.stream) != -1) return 1;
+        d.max_pages = 16; d.max_sparse_blks = INT32_MAX - 127; d.sparse_blks_i32 = ctx.d_sb;
+        if (rawops_q4_qsa_paged_gqa_cube(&d, ctx.stream) != -1) return 1;
+        d.max_sparse_blks = 0; d.sparse_blks_i32 = nullptr;
+
+        // Split-K reduce index overflow (num_rows * Hq > INT32_MAX - 48)
+        d.num_rows = (INT32_MAX - 48) / 16 + 1; d.Hq = 16; d.num_splits = 2;
         d.part_o_f32 = ctx.d_po; d.part_m_f32 = ctx.d_pm; d.part_l_f32 = ctx.d_pl;
         if (rawops_q4_qsa_paged_gqa_cube(&d, ctx.stream) != -1) return 1;
-        d.num_rows = 1; d.num_splits = 1;
+
+        // Task count overflow (num_rows * num_splits > INT32_MAX)
+        d.num_rows = (INT32_MAX / 2) + 1; d.Hq = 1; d.num_splits = 2;
+        if (rawops_q4_qsa_paged_gqa_cube(&d, ctx.stream) != -1) return 1;
+        d.num_rows = 1; d.Hq = 3; d.num_splits = 1;
         d.part_o_f32 = nullptr; d.part_m_f32 = nullptr; d.part_l_f32 = nullptr;
 
         // Unaligned ws
