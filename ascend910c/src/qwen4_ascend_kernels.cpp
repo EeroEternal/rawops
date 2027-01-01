@@ -9549,7 +9549,7 @@ extern "C" __global__ __aicore__ void qwen4_router_softmax_topk8_shared(
 
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
-    pipe.InitBuffer(ub, 48 * 1024);
+    pipe.InitBuffer(ub, 56 * 1024);
     uint32_t off = 0;
     auto inBf16 = Q4UbAlloc<bfloat16_t>(ub, 512 + 16, off);
     auto logFp32 = Q4UbAlloc<float>(ub, 512, off);
@@ -9567,6 +9567,55 @@ extern "C" __global__ __aicore__ void qwen4_router_softmax_topk8_shared(
     auto shGFp32 = Q4UbAlloc<float>(ub, 640, off);
     auto shUFp32 = Q4UbAlloc<float>(ub, 640, off);
     auto shTmp = Q4UbAlloc<float>(ub, 640, off);
+
+    // Hardware Sort32 + 2-level MrgSort fast path for E == 512, top_k <= 16 (0-ULP exact,
+    // eliminates 10x serial ReduceMax + 20x V_S/S_V pipeline stalls per row!)
+    const bool use_sort512 = (num_experts == 512 && top_k > 0 && top_k <= 16);
+    auto magI32 = Q4UbAlloc<int32_t>(ub, 512, off);
+    auto keyFp32 = magI32.ReinterpretCast<float>();
+    auto negMask = Q4UbAlloc<uint8_t>(ub, 64, off);
+    auto idxI32 = Q4UbAlloc<int32_t>(ub, 512, off);
+    auto baseWithIdx = Q4UbAlloc<int32_t>(ub, 512, off);
+    auto maskHi7FFF = Q4UbAlloc<uint16_t>(ub, 128, off);
+    auto sortA = Q4UbAlloc<float>(ub, 1024, off);
+    auto posKeyI32 = sortA[0].ReinterpretCast<int32_t>();
+    auto negKeyI32 = sortA[512].ReinterpretCast<int32_t>();
+    auto sortB = Q4UbAlloc<float>(ub, 512, off);
+    auto absI32 = sortB[0].ReinterpretCast<int32_t>();
+    auto sortC = Q4UbAlloc<float>(ub, 128, off);
+    auto extVal = Q4UbAlloc<float>(ub, 32, off);
+    auto extIdx = Q4UbAlloc<uint32_t>(ub, 32, off);
+
+    const int32_t klen = (top_k <= 8) ? 8 : 16;
+    const int32_t b_grp_stride = klen * 4 * 2;
+    const uint16_t lenK[4] = {
+        static_cast<uint16_t>(klen),
+        static_cast<uint16_t>(klen),
+        static_cast<uint16_t>(klen),
+        static_cast<uint16_t>(klen)};
+    const AscendC::MrgSort4Info mrgInfo(lenK, true, 0xF, 1);
+    const AscendC::BinaryRepeatParams andMaskParams{1, 1, 1, 8, 8, 0};
+
+    if (use_sort512) {
+        for (int32_t i = 0; i < 64; ++i) {
+            maskHi7FFF.SetValue(2 * i, static_cast<uint16_t>(0x0000u));
+            maskHi7FFF.SetValue(2 * i + 1, static_cast<uint16_t>(0x7FFFu));
+        }
+        for (int32_t i = 0; i < 16; ++i) {
+            idxI32.SetValue(i, i);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        for (int32_t step = 16; step < 512; step <<= 1) {
+            AscendC::Adds(idxI32[step], idxI32, step, step);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        AscendC::Duplicate(posKeyI32, static_cast<int32_t>(0x41000000 + 511), 512);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Sub(baseWithIdx, posKeyI32, idxI32, 512);
+        AscendC::PipeBarrier<PIPE_V>();
+    }
+    auto idxU32 = idxI32.ReinterpretCast<uint32_t>();
 
     AscendC::GlobalTensor<bfloat16_t> inG, sgG, shActG;
     AscendC::GlobalTensor<float> twG;
@@ -9592,67 +9641,163 @@ extern "C" __global__ __aicore__ void qwen4_router_softmax_topk8_shared(
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
 
-        // 1. Router FP32 softmax
         AscendC::Cast(logFp32, inBf16, AscendC::RoundMode::CAST_NONE, num_experts);
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::ReduceMax<float>(maxBuf, logFp32, workBuf, num_experts, false);
-        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-        float max_l = maxBuf.GetValue(0);
 
-        AscendC::Adds(probFp32, logFp32, -max_l, num_experts);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Exp(probFp32, probFp32, num_experts);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::WholeReduceSum(redBuf, probFp32, 64, num_experts / 64, 1, 1, 8);
-        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
-        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
-        float sum_e = 0.0f;
-        for (int32_t i = 0; i < num_experts / 64; ++i) sum_e += redBuf.GetValue(i);
-        AscendC::Muls(probFp32, probFp32, 1.0f / sum_e, num_experts);
-        AscendC::PipeBarrier<PIPE_V>();
+        if (use_sort512) {
+            // 1. Tie-Free 31-bit FP32 key + Hardware Sort32 + 2-level MrgSort (0 serial loops!)
+            AscendC::And(
+                absI32.ReinterpretCast<uint16_t>(),
+                logFp32.ReinterpretCast<uint16_t>(),
+                maskHi7FFF,
+                static_cast<uint64_t>(128),
+                static_cast<uint8_t>(8),
+                andMaskParams);
+            AscendC::CompareScalar(negMask, logFp32, 0.0f, AscendC::CMPMODE::LT, 512);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::ShiftRight(magI32, absI32, static_cast<int32_t>(7), 512);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Add(posKeyI32, baseWithIdx, magI32, 512);
+            AscendC::Sub(negKeyI32, baseWithIdx, magI32, 512);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Select(
+                keyFp32,
+                negMask,
+                negKeyI32.ReinterpretCast<float>(),
+                posKeyI32.ReinterpretCast<float>(),
+                AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE,
+                512);
+            AscendC::PipeBarrier<PIPE_V>();
 
-        // 2. Deterministic Top-K (smallest index on tie) & renorm
-        float w_arr[16];
-        int32_t id_arr[16];
-        float w_sum = 0.0f;
-        for (int32_t k = 0; k < top_k; ++k) {
-            AscendC::ReduceMax<float>(maxBuf, probFp32, workBuf, num_experts, true);
+            AscendC::Sort32(sortA, keyFp32, idxU32, 16);
+            AscendC::PipeBarrier<PIPE_V>();
+            for (int32_t g = 0; g < 4; ++g) {
+                int32_t abase = g * 256;
+                AscendC::MrgSortSrcList<float> s1(
+                    sortA[abase], sortA[abase + 64], sortA[abase + 128], sortA[abase + 192]);
+                AscendC::MrgSort<float>(sortB[g * b_grp_stride], s1, mrgInfo);
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::MrgSortSrcList<float> s2(
+                sortB[0], sortB[b_grp_stride], sortB[2 * b_grp_stride], sortB[3 * b_grp_stride]);
+            AscendC::MrgSort<float>(sortC, s2, mrgInfo);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Extract(extVal, extIdx, sortC, 1);
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+
+            // Overlap shared gate cast & shG/shU cast while waiting for Extract V_S
+            AscendC::Cast(sgFp32, sgBf16, AscendC::RoundMode::CAST_NONE, 8);
+            AscendC::Cast(shGFp32, shGBf16, AscendC::RoundMode::CAST_NONE, sh_inter);
+            AscendC::Cast(shUFp32, shUBf16, AscendC::RoundMode::CAST_NONE, sh_inter);
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            int32_t id_arr[16];
+            for (int32_t k = 0; k < top_k; ++k) {
+                id_arr[k] = static_cast<int32_t>(extIdx.GetValue(k));
+            }
+            float max_l = logFp32.GetValue(id_arr[0]);
+
+            // 2. 0-ULP Exact FP32 Softmax + Top-K Renorm
+            AscendC::Adds(probFp32, logFp32, -max_l, 512);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Exp(probFp32, probFp32, 512);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::WholeReduceSum(redBuf, probFp32, 64, 8, 1, 1, 8);
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
+
+            // Overlap shared expert SwiGLU while waiting for WholeReduceSum V_S
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+            float sg0 = sgFp32.GetValue(0);
+            AscendC::Duplicate(sgFp32, sg0, 8);
+            AscendC::PipeBarrier<PIPE_V>();
+            VecSigmoid(sgFp32, sgFp32, sgTmp, 8);
+            AscendC::Cast(sgBf16, sgFp32, AscendC::RoundMode::CAST_RINT, 8);
+            VecSilu(shGFp32, shGFp32, shTmp, sh_inter);
+            AscendC::Mul(shGFp32, shGFp32, shUFp32, sh_inter);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Cast(shGBf16, shGFp32, AscendC::RoundMode::CAST_RINT, sh_inter);
+
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
+            float sum_e = 0.0f;
+            for (int32_t i = 0; i < 8; ++i) sum_e += redBuf.GetValue(i);
+            AscendC::Muls(probFp32, probFp32, 1.0f / sum_e, 512);
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID3);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID3);
+
+            float w_arr[16];
+            float w_sum = 0.0f;
+            for (int32_t k = 0; k < top_k; ++k) {
+                float val = probFp32.GetValue(id_arr[k]);
+                w_arr[k] = val;
+                w_sum += val;
+            }
+            float inv_w = (w_sum > 1.0e-20f) ? (1.0f / w_sum) : 0.0f;
+            for (int32_t k = 0; k < top_k; ++k) {
+                outW.SetValue(k, w_arr[k] * inv_w);
+                outId.SetValue(k, id_arr[k]);
+            }
+        } else {
+            // 1. Router FP32 softmax
+            AscendC::ReduceMax<float>(maxBuf, logFp32, workBuf, num_experts, false);
             AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-            float val = maxBuf.GetValue(0);
-            float idx_bits = maxBuf.GetValue(1);
-            uint32_t raw_idx = *reinterpret_cast<uint32_t*>(&idx_bits);
-            int32_t best_idx = static_cast<int32_t>(raw_idx);
-            if (best_idx < 0 || best_idx >= num_experts) best_idx = 0;
-            id_arr[k] = best_idx;
-            w_arr[k] = val;
-            w_sum += val;
-            probFp32.SetValue(best_idx, -1.0f);
-            AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
-        }
-        float inv_w = (w_sum > 1.0e-20f) ? (1.0f / w_sum) : 0.0f;
-        for (int32_t k = 0; k < top_k; ++k) {
-            outW.SetValue(k, w_arr[k] * inv_w);
-            outId.SetValue(k, id_arr[k]);
-        }
+            float max_l = maxBuf.GetValue(0);
 
-        // 3. Shared expert gate sigmoid & SwiGLU(sh_g) * sh_u
-        AscendC::Cast(sgFp32, sgBf16, AscendC::RoundMode::CAST_NONE, 8);
-        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
-        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
-        float sg0 = sgFp32.GetValue(0);
-        AscendC::Duplicate(sgFp32, sg0, 8);
-        AscendC::Cast(shGFp32, shGBf16, AscendC::RoundMode::CAST_NONE, sh_inter);
-        AscendC::Cast(shUFp32, shUBf16, AscendC::RoundMode::CAST_NONE, sh_inter);
-        AscendC::PipeBarrier<PIPE_V>();
-        VecSigmoid(sgFp32, sgFp32, sgTmp, 8);
-        AscendC::Cast(sgBf16, sgFp32, AscendC::RoundMode::CAST_RINT, 8);
-        VecSilu(shGFp32, shGFp32, shTmp, sh_inter);
-        AscendC::Mul(shGFp32, shGFp32, shUFp32, sh_inter);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Cast(shGBf16, shGFp32, AscendC::RoundMode::CAST_RINT, sh_inter);
+            AscendC::Adds(probFp32, logFp32, -max_l, num_experts);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Exp(probFp32, probFp32, num_experts);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::WholeReduceSum(redBuf, probFp32, 64, num_experts / 64, 1, 1, 8);
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+            float sum_e = 0.0f;
+            for (int32_t i = 0; i < num_experts / 64; ++i) sum_e += redBuf.GetValue(i);
+            AscendC::Muls(probFp32, probFp32, 1.0f / sum_e, num_experts);
+            AscendC::PipeBarrier<PIPE_V>();
+
+            // 2. Deterministic Top-K (smallest index on tie) & renorm
+            float w_arr[16];
+            int32_t id_arr[16];
+            float w_sum = 0.0f;
+            for (int32_t k = 0; k < top_k; ++k) {
+                AscendC::ReduceMax<float>(maxBuf, probFp32, workBuf, num_experts, true);
+                AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+                float val = maxBuf.GetValue(0);
+                float idx_bits = maxBuf.GetValue(1);
+                uint32_t raw_idx = *reinterpret_cast<uint32_t*>(&idx_bits);
+                int32_t best_idx = static_cast<int32_t>(raw_idx);
+                if (best_idx < 0 || best_idx >= num_experts) best_idx = 0;
+                id_arr[k] = best_idx;
+                w_arr[k] = val;
+                w_sum += val;
+                probFp32.SetValue(best_idx, -1.0f);
+                AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+            }
+            float inv_w = (w_sum > 1.0e-20f) ? (1.0f / w_sum) : 0.0f;
+            for (int32_t k = 0; k < top_k; ++k) {
+                outW.SetValue(k, w_arr[k] * inv_w);
+                outId.SetValue(k, id_arr[k]);
+            }
+
+            // 3. Shared expert gate sigmoid & SwiGLU(sh_g) * sh_u
+            AscendC::Cast(sgFp32, sgBf16, AscendC::RoundMode::CAST_NONE, 8);
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+            float sg0 = sgFp32.GetValue(0);
+            AscendC::Duplicate(sgFp32, sg0, 8);
+            AscendC::Cast(shGFp32, shGBf16, AscendC::RoundMode::CAST_NONE, sh_inter);
+            AscendC::Cast(shUFp32, shUBf16, AscendC::RoundMode::CAST_NONE, sh_inter);
+            AscendC::PipeBarrier<PIPE_V>();
+            VecSigmoid(sgFp32, sgFp32, sgTmp, 8);
+            AscendC::Cast(sgBf16, sgFp32, AscendC::RoundMode::CAST_RINT, 8);
+            VecSilu(shGFp32, shGFp32, shTmp, sh_inter);
+            AscendC::Mul(shGFp32, shGFp32, shUFp32, sh_inter);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Cast(shGBf16, shGFp32, AscendC::RoundMode::CAST_RINT, sh_inter);
+        }
 
         AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);

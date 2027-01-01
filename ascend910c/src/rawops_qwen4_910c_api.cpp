@@ -427,8 +427,8 @@ int32_t rawops_q4_router_topk_shared(const rawops_q4_router_desc_t* d, void* str
     if (!d || d->struct_size < sizeof(*d)) return -1;
     if (d->num_rows <= 0) return 0;
     auto st = reinterpret_cast<aclrtStream>(stream);
-    if (((d->num_experts == 256 && d->num_rows >= 768) ||
-         (d->num_experts == 512 && d->num_rows > 512)) &&
+    if (((d->num_experts == 256 && d->num_rows >= 64) ||
+         (d->num_experts == 512 && d->num_rows >= 64)) &&
         d->top_k > 0 && d->top_k <= 16 && d->sh_inter > 0 && d->sh_inter <= 640 &&
         d->row_stride >= d->num_experts + 1 + 2 * d->sh_inter && d->row_stride <= 1024) {
         uint32_t bd = q4_clamp_aiv((d->num_rows + 1) / 2, d->max_aiv);

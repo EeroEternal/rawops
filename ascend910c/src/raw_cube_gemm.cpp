@@ -1183,6 +1183,22 @@ extern "C" __global__ __aicore__ void raw_910c_cube_32x448_k320_nz_nt(
     run_raw_cube_1wave_k1_nz_nt<32, 448, 320, 32>(a_gm, b_gm, c_gm, M, N, K);
 }
 
+extern "C" __global__ __aicore__ void raw_910c_cube_16x112_k768_1w_nz_nt(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_1wave_k1_nz_nt<16, 112, 768, 128>(a_gm, b_gm, c_gm, M, N, K);
+}
+
+extern "C" __global__ __aicore__ void raw_910c_cube_32x112_k768_1w_nz_nt(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_1wave_k1_nz_nt<32, 112, 768, 128>(a_gm, b_gm, c_gm, M, N, K);
+}
+
 // --- Pure AIC_ONLY 2-Way Split-K FRACTAL_NZ (trans_b=1) -> FP32 partials [2, M, N] ---
 extern "C" __global__ __aicore__ void raw_910c_cube_splitk2_16x32_k1280_nz_t(
     GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR ws_fp32_gm, int32_t M, int32_t N, int32_t K)

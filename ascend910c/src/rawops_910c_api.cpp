@@ -37,6 +37,8 @@
 #include "aclrtlaunch_raw_910c_cube_48x224_k384_nz_nt.h"
 #include "aclrtlaunch_raw_910c_cube_16x448_k320_nz_nt.h"
 #include "aclrtlaunch_raw_910c_cube_32x448_k320_nz_nt.h"
+#include "aclrtlaunch_raw_910c_cube_16x112_k768_1w_nz_nt.h"
+#include "aclrtlaunch_raw_910c_cube_32x112_k768_1w_nz_nt.h"
 #include "aclrtlaunch_raw_910c_cube_128x128_k256_nz_nt.h"
 #include "aclrtlaunch_raw_910c_cube_128x256_k256_nz_nt.h"
 #include "aclrtlaunch_raw_910c_cube_splitk2_16x32_k1280_nz_t.h"
@@ -58,6 +60,7 @@
 #include "aclrtlaunch_raw_910c_p2p_ar_push_sync.h"
 #include "aclrtlaunch_raw_910c_p2p_ar_reduce_hc_rmsnorm.h"
 
+#include <cstdlib>
 #include <mutex>
 
 namespace {
@@ -185,6 +188,9 @@ int32_t rawops_910c_bf16_gemm_ex(
                         ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x96_k512_nz_nt)(
                             rawops_grid(M, N, 16, 96, cap), st, a_mut, b_mut, c, M, N, K);
                     }
+                } else if (K <= 768 && N <= 2688) {
+                    ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x112_k768_1w_nz_nt)(
+                        rawops_grid(M, N, 16, 112, cap), st, a_mut, b_mut, c, M, N, K);
                 } else if (K <= 768) {
                     ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x112_k768_nz_nt)(
                         rawops_grid(M, N, 16, 112, cap), st, a_mut, b_mut, c, M, N, K);
@@ -216,8 +222,13 @@ int32_t rawops_910c_bf16_gemm_ex(
                             rawops_grid(M, N, 48, 96, cap), st, a_mut, b_mut, c, M, N, K);
                     }
                 } else if (M <= 32) {
-                    ACLRT_LAUNCH_KERNEL(raw_910c_cube_32x112_k768_nz_nt)(
-                        rawops_grid(M, N, 32, 112, cap), st, a_mut, b_mut, c, M, N, K);
+                    if (K <= 768 && N <= 2688) {
+                        ACLRT_LAUNCH_KERNEL(raw_910c_cube_32x112_k768_1w_nz_nt)(
+                            rawops_grid(M, N, 32, 112, cap), st, a_mut, b_mut, c, M, N, K);
+                    } else {
+                        ACLRT_LAUNCH_KERNEL(raw_910c_cube_32x112_k768_nz_nt)(
+                            rawops_grid(M, N, 32, 112, cap), st, a_mut, b_mut, c, M, N, K);
+                    }
                 } else {
                     ACLRT_LAUNCH_KERNEL(raw_910c_cube_48x112_k512_nz_nt)(
                         rawops_grid(M, N, 48, 112, cap), st, a_mut, b_mut, c, M, N, K);
@@ -523,8 +534,21 @@ int32_t rawops_p2p_ar_hc_rmsnorm(const rawops_p2p_ar_hc_rmsnorm_desc_t* d, void*
     void* nh_m    = do_norm ? d->next_h_norm : nullptr;
 
     if (d->world_size > 1) {
+        static int32_t s_max_ch = []() {
+            const char* env = std::getenv("RAWOPS_P2P_MAX_CH");
+            return env ? std::atoi(env) : 4;
+        }();
+        int32_t ch = 1;
+        int32_t num_elems = d->T * d->H;
+        if (d->world_size <= 8 && s_max_ch > 1 && (num_elems & 15) == 0) {
+            if (num_elems >= 81920 && s_max_ch >= 4) {
+                ch = 4;
+            } else if (num_elems >= 20480 && s_max_ch >= 2) {
+                ch = 2;
+            }
+        }
         ACLRT_LAUNCH_KERNEL(raw_910c_p2p_ar_push_sync)(
-            static_cast<uint32_t>(d->world_size), st,
+            static_cast<uint32_t>(d->world_size * ch), st,
             in_m, p_m, ep_m, d->T, d->H, d->rank, d->world_size);
     }
     int32_t aiv_cap = (d->max_aiv > 0) ? d->max_aiv : 48;
