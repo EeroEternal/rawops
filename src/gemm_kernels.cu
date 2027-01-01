@@ -6,6 +6,7 @@
 //   L2: gemm_l2_decode_gemv_*  - FlashInfer bf16_gemv-inspired vectorized Decode kernel
 //   L3: gemm_l3_mma_*          - PTX mma.sync.m16n8k16 + ldmatrix + cp.async pipeline + XOR swizzle
 
+#include <cuda.h>
 #include <cuda_bf16.h>
 #include <stdint.h>
 
@@ -252,7 +253,7 @@ __device__ __forceinline__ void mbarrier_wait_parity(uint64_t* bar, uint32_t par
         "{\n"
         ".reg .pred P1;\n"
         "LAB_WAIT_%=:\n"
-        "mbarrier.try_wait.parity.shared.b64 P1, [%0], %1;\n"
+        "mbarrier.try_wait.parity.shared::cta.b64 P1, [%0], %1, 0x989680;\n"
         "@!P1 bra LAB_WAIT_%=;\n"
         "}\n"
         :: "r"(addr), "r"(parity) : "memory"
@@ -1099,3 +1100,5 @@ extern "C" __global__ void splitk_reduce_bf16(
         }
     }
 }
+
+#include "mxfp8_kernels.cuh"
