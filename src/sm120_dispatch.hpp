@@ -144,9 +144,10 @@ inline DispatchPlan select_sm120_plan(int M, int N, int K, int sm_count = 156) {
     };
 
     // 1. M == 1..8 decode: single-launch PTX Warp Split-K (zero dPartial, zero 2nd launch)
+    //    Use BN=32 only when N >= 4096 so N=2048 keeps 128 CTAs (18.43 us / 111.1% on RTX 5090).
     //    Falls back to L2 Decode GEMV for M == 1 when K is not 128-aligned.
     if (M <= 8) {
-        if ((N >= 4096 || (M <= 6 && M > 1)) && validate_warp_splitk(32, 8, 256, 4, M, N, K)) {
+        if (N >= 4096 && validate_warp_splitk(32, 8, 256, 4, M, N, K)) {
             return make_wsk(kInstantiatedWarpSplitKTactics[5]);
         }
         if (validate_warp_splitk(16, 8, 256, 6, M, N, K)) {
@@ -205,7 +206,12 @@ inline DispatchPlan select_sm120_plan(int M, int N, int K, int sm_count = 156) {
         if (max_sk < 1) max_sk = 1;
         int64_t target_sk = 1;
         if (tiles_64x64 * 3 <= sm64) {
-            target_sk = (sm64 + tiles_64x64 - 1) / tiles_64x64;
+            // Avoid spilling a thin tail wave on 170-SM RTX 5090 (e.g. 32*6=192 > 170);
+            // only round up to ceil when floor leaves >= 75% of a tile idle (e.g. 156%32=28 on 6000D).
+            int64_t fl = sm64 / tiles_64x64;
+            int64_t rem = sm64 % tiles_64x64;
+            target_sk = (rem * 4 >= tiles_64x64 * 3) ? (fl + 1) : fl;
+            if (target_sk < 2) target_sk = 2;
         } else if (tiles_64x64 < sm64) {
             target_sk = (2 * sm64) / tiles_64x64;
             if (target_sk < 2) target_sk = 2;
