@@ -399,6 +399,10 @@ public:
     void* gqa_part_o = nullptr;        // [16, 16, n_q_local, 256] FP32
     void* gqa_part_m = nullptr;        // [16, 16, n_q_local] FP32
     void* gqa_part_l = nullptr;        // [16, 16, n_q_local] FP32
+    void* qsa_cube_ws = nullptr;       // [24 * 192 KiB] L2-resident Cube QSA scratch
+    uint64_t qsa_cube_ws_bytes = 0;
+    bool enable_qsa_cube = true;
+    int32_t qsa_cube_min_batch = 16;   // Dense decode uses Cube for B >= min_batch; prefill & sparse always use Cube
     void* idx_scores_buf = nullptr;    // [LC_SCORE_CHUNK, max_idx_blocks] FP32
     void* sparse_blks_buf = nullptr;   // [max_step_tokens, topk_blocks] I32
     void* attn_partial_buf = nullptr;  // [max_step_tokens, H] BF16
@@ -1035,6 +1039,15 @@ public:
             return false;
         }
         if (!ops.q4_gdn_decode_fused) enable_gdn_fused = false;
+        const bool qsa_cube_supported =
+            (ops.q4_qsa_paged_gqa_cube != nullptr) && (n_q_local <= 16) && (cfg.head_dim == 256);
+        enable_qsa_cube = qsa_cube_supported;
+        if (const char* env = std::getenv("XENGINE_RAWOPS_QSA_CUBE")) {
+            enable_qsa_cube = (std::atoi(env) != 0) && qsa_cube_supported;
+        }
+        if (const char* env = std::getenv("XENGINE_RAWOPS_QSA_CUBE_MIN_BATCH")) {
+            qsa_cube_min_batch = std::max(1, std::atoi(env));
+        }
 
         // 1. Multi-process HCCS P2P IPC bootstrap (zero HCCL!)
         p2p_buf       = dalloc(RAWOPS_P2P_BUF_BYTES, true);
@@ -1383,6 +1396,8 @@ public:
         gqa_part_o       = dalloc(16ull * 16 * n_q_local * cfg.head_dim * 4, false);
         gqa_part_m       = dalloc(16ull * 16 * n_q_local * 4, false);
         gqa_part_l       = dalloc(16ull * 16 * n_q_local * 4, false);
+        qsa_cube_ws_bytes = 24ull * 192ull * 1024ull;
+        qsa_cube_ws      = dalloc(qsa_cube_ws_bytes, false);
         idx_scores_buf   = dalloc(static_cast<size_t>(LC_SCORE_CHUNK) * max_idx_blocks * 4, false);
         sparse_blks_buf  = dalloc(static_cast<size_t>(mt) * topk_blocks * 4, false);
         attn_partial_buf = dalloc(static_cast<size_t>(mt) * H * 2, false);
@@ -1802,28 +1817,72 @@ public:
                     sparse_k = topk_blocks;
                 }
 
-                rawops_q4_qsa_gqa_desc_t gqd{};
-                gqd.struct_size = sizeof(gqd);
-                gqd.q = q_buf;
-                gqd.gate = gate_buf;
-                gqd.k_cache = k_caches[ql];
-                gqd.v_cache = v_caches[ql];
-                gqd.block_table_i32 = block_table_npu;
-                gqd.positions_i32 = positions_npu;
-                gqd.tok_to_seq_i32 = tts_ptr;
-                gqd.sparse_blks_i32 = sparse_ptr;
-                gqd.part_o_f32 = (qsa_splits > 1) ? gqa_part_o : nullptr;
-                gqd.part_m_f32 = (qsa_splits > 1) ? gqa_part_m : nullptr;
-                gqd.part_l_f32 = (qsa_splits > 1) ? gqa_part_l : nullptr;
-                gqd.out_bf16 = attn_out_buf;
-                gqd.num_rows = rows;
-                gqd.Hq = n_q_local;
-                gqd.max_pages = max_pages_per_seq;
-                gqd.max_sparse_blks = sparse_k;
-                gqd.num_splits = qsa_splits;
-                gqd.sm_scale = sm_scale;
-                gqd.max_aiv = static_cast<int32_t>(info.aiv_cores);
-                q4_op_check(ops.q4_qsa_paged_gqa(&gqd, stream), "q4_qsa_paged_gqa");
+                const bool use_cube_qsa =
+                    enable_qsa_cube && ops.q4_qsa_paged_gqa_cube != nullptr &&
+                    (!is_decode || is_longctx || rows >= qsa_cube_min_batch);
+                if (use_cube_qsa) {
+                    int32_t cube_splits = 1;
+                    if (is_decode && rows <= 16) {
+                        int32_t eff_kv = is_longctx ? (sparse_k * 4) : max_kv_len;
+                        int32_t kv_blks = (eff_kv + 63) / 64;
+                        if (kv_blks >= 4) {
+                            int32_t aic = static_cast<int32_t>(info.aic_cores);
+                            cube_splits = std::min(16, std::max(1, aic / rows));
+                            if (cube_splits > kv_blks) cube_splits = kv_blks;
+                            if (rows * cube_splits > 256) cube_splits = 256 / rows;
+                            if (cube_splits < 1) cube_splits = 1;
+                        }
+                    }
+                    rawops_q4_qsa_gqa_cube_desc_t cqd{};
+                    cqd.struct_size = sizeof(cqd);
+                    cqd.flags = (!is_decode && !is_longctx) ? RAWOPS_Q4_QSA_CUBE_GROUP_Q : 0u;
+                    cqd.q = q_buf;
+                    cqd.gate = gate_buf;
+                    cqd.k_cache = k_caches[ql];
+                    cqd.v_cache = v_caches[ql];
+                    cqd.block_table_i32 = block_table_npu;
+                    cqd.positions_i32 = positions_npu;
+                    cqd.tok_to_seq_i32 = tts_ptr;
+                    cqd.sparse_blks_i32 = sparse_ptr;
+                    cqd.part_o_f32 = (cube_splits > 1) ? gqa_part_o : nullptr;
+                    cqd.part_m_f32 = (cube_splits > 1) ? gqa_part_m : nullptr;
+                    cqd.part_l_f32 = (cube_splits > 1) ? gqa_part_l : nullptr;
+                    cqd.out_bf16 = attn_out_buf;
+                    cqd.ws = qsa_cube_ws;
+                    cqd.ws_bytes = qsa_cube_ws_bytes;
+                    cqd.num_rows = rows;
+                    cqd.Hq = n_q_local;
+                    cqd.max_pages = max_pages_per_seq;
+                    cqd.max_sparse_blks = sparse_k;
+                    cqd.num_splits = cube_splits;
+                    cqd.sm_scale = sm_scale;
+                    cqd.max_aic = static_cast<int32_t>(info.aic_cores);
+                    cqd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                    q4_op_check(ops.q4_qsa_paged_gqa_cube(&cqd, stream), "q4_qsa_paged_gqa_cube");
+                } else {
+                    rawops_q4_qsa_gqa_desc_t gqd{};
+                    gqd.struct_size = sizeof(gqd);
+                    gqd.q = q_buf;
+                    gqd.gate = gate_buf;
+                    gqd.k_cache = k_caches[ql];
+                    gqd.v_cache = v_caches[ql];
+                    gqd.block_table_i32 = block_table_npu;
+                    gqd.positions_i32 = positions_npu;
+                    gqd.tok_to_seq_i32 = tts_ptr;
+                    gqd.sparse_blks_i32 = sparse_ptr;
+                    gqd.part_o_f32 = (qsa_splits > 1) ? gqa_part_o : nullptr;
+                    gqd.part_m_f32 = (qsa_splits > 1) ? gqa_part_m : nullptr;
+                    gqd.part_l_f32 = (qsa_splits > 1) ? gqa_part_l : nullptr;
+                    gqd.out_bf16 = attn_out_buf;
+                    gqd.num_rows = rows;
+                    gqd.Hq = n_q_local;
+                    gqd.max_pages = max_pages_per_seq;
+                    gqd.max_sparse_blks = sparse_k;
+                    gqd.num_splits = qsa_splits;
+                    gqd.sm_scale = sm_scale;
+                    gqd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                    q4_op_check(ops.q4_qsa_paged_gqa(&gqd, stream), "q4_qsa_paged_gqa");
+                }
 
                 emit_gemm_nz_nt(attn_out_buf, qsa.w_o_nz, attn_partial_buf, rows, H, q_out_local_dim);
             } else {

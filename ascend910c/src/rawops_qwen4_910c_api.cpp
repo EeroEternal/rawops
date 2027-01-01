@@ -3,6 +3,7 @@
 
 #include "rawops/rawops_qwen4.h"
 #include "acl/acl.h"
+#include <climits>
 
 #include "aclrtlaunch_raw_910c_q4_bf16_nd_to_nz.h"
 #include "aclrtlaunch_raw_910c_q4_quant_pack_w8a8_nz.h"
@@ -50,6 +51,7 @@
 #include "aclrtlaunch_qwen4_qsa_paged_gqa_fwd.h"
 #include "aclrtlaunch_qwen4_qsa_paged_gqa_splitk.h"
 #include "aclrtlaunch_qwen4_qsa_paged_gqa_splitk_reduce.h"
+#include "aclrtlaunch_raw_910c_mix_qsa_paged_gqa.h"
 #include "aclrtlaunch_qwen4_router_softmax_topk8_shared.h"
 #include "aclrtlaunch_qwen4_router_softmax_topk8_shared_prefill.h"
 
@@ -450,6 +452,59 @@ int32_t rawops_q4_qsa_paged_gqa(const rawops_q4_qsa_gqa_desc_t* d, void* stream)
             mut(d->block_table_i32), mut(d->positions_i32), mut(d->tok_to_seq_i32),
             mut(d->sparse_blks_i32), d->out_bf16,
             d->num_rows, d->Hq, d->max_pages, d->max_sparse_blks, d->sm_scale));
+    }
+    return 0;
+}
+
+int32_t rawops_q4_qsa_paged_gqa_cube(const rawops_q4_qsa_gqa_cube_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d)) return -1;
+    if ((d->flags & ~RAWOPS_Q4_QSA_CUBE_GROUP_Q) != 0u) return -1;
+    if (d->num_rows < 0 || d->num_rows > (INT32_MAX - 16) || d->Hq <= 0 || d->Hq > 16) return -1;
+    if (d->max_pages <= 0 || d->max_pages > (INT32_MAX / 16)) return -1;
+    if (d->num_splits <= 0 || d->num_splits > 64) return -1;
+    if (d->max_aic < 0 || d->max_aiv < 0) return -1;
+    if (d->max_sparse_blks < 0 || d->max_sparse_blks > (INT32_MAX - 128) ||
+        (d->max_sparse_blks > 0 && !d->sparse_blks_i32)) {
+        return -1;
+    }
+    if (d->num_splits > 1 &&
+        static_cast<int64_t>(d->num_rows) * static_cast<int64_t>(d->Hq) > static_cast<int64_t>(INT32_MAX - 48)) {
+        return -1;
+    }
+    if (d->num_rows == 0) return 0;
+    if (!d->q || !d->gate || !d->k_cache || !d->v_cache || !d->block_table_i32 ||
+        !d->positions_i32 || !d->tok_to_seq_i32 || !d->out_bf16 || !d->ws) {
+        return -1;
+    }
+    if ((reinterpret_cast<uintptr_t>(d->ws) & 63u) != 0u) return -1;
+    if (d->num_splits > 1 && (!d->part_o_f32 || !d->part_m_f32 || !d->part_l_f32)) return -1;
+
+    const bool is_sparse = (d->sparse_blks_i32 != nullptr && d->max_sparse_blks > 0);
+    const bool group_q =
+        ((d->flags & RAWOPS_Q4_QSA_CUBE_GROUP_Q) != 0u) && !is_sparse && d->num_splits == 1 && d->Hq <= 8;
+    const int32_t q_group = group_q ? (16 / d->Hq) : 1;
+    const int64_t n_chunks = (static_cast<int64_t>(d->num_rows) + q_group - 1) / q_group;
+    const int64_t total_tasks = n_chunks * static_cast<int64_t>(d->num_splits);
+    if (total_tasks > INT32_MAX) return -1;
+    const int32_t cap = (d->max_aic > 0 && d->max_aic <= 24) ? d->max_aic : 24;
+    const uint32_t grid = static_cast<uint32_t>(total_tasks < cap ? total_tasks : cap);
+    const uint64_t needed_ws = static_cast<uint64_t>(grid) * 192ull * 1024ull;
+    if (d->ws_bytes < needed_ws) return -2;
+
+    auto st = reinterpret_cast<aclrtStream>(stream);
+    RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_mix_qsa_paged_gqa)(
+        grid, st,
+        mut(d->q), mut(d->gate), mut(d->k_cache), mut(d->v_cache),
+        mut(d->block_table_i32), mut(d->positions_i32), mut(d->tok_to_seq_i32),
+        mut(d->sparse_blks_i32),
+        d->part_o_f32, d->part_m_f32, d->part_l_f32, d->out_bf16, d->ws,
+        d->num_rows, d->Hq, d->max_pages, d->max_sparse_blks, d->num_splits, q_group, d->sm_scale));
+    if (d->num_splits > 1) {
+        uint32_t bd_red = q4_clamp_aiv(
+            static_cast<int64_t>(d->num_rows) * static_cast<int64_t>(d->Hq), d->max_aiv);
+        RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_qsa_paged_gqa_splitk_reduce)(
+            bd_red, st, d->part_o_f32, d->part_m_f32, d->part_l_f32,
+            mut(d->gate), d->out_bf16, d->num_rows, d->Hq, d->num_splits));
     }
     return 0;
 }
