@@ -1075,7 +1075,8 @@ extern "C" __global__ void splitk_reduce_bf16(
 ) {
     int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
     if (idx >= elems) return;
-    if (idx + 1 < elems) {
+    // Fast aligned float2 path requires even `elems` so `(int64_t)sk * elems + idx` is 8B-aligned.
+    if ((elems & 1) == 0) {
         float s0 = 0.0f, s1 = 0.0f;
         for (int sk = 0; sk < split_k; ++sk) {
             float2 v = *reinterpret_cast<const float2*>(partial + (int64_t)sk * elems + idx);
@@ -1089,5 +1090,12 @@ extern "C" __global__ void splitk_reduce_bf16(
             s0 += partial[(int64_t)sk * elems + idx];
         }
         C[idx] = __float2bfloat16(s0);
+        if (idx + 1 < elems) {
+            float s1 = 0.0f;
+            for (int sk = 0; sk < split_k; ++sk) {
+                s1 += partial[(int64_t)sk * elems + idx + 1];
+            }
+            C[idx + 1] = __float2bfloat16(s1);
+        }
     }
 }

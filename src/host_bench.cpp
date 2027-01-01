@@ -163,22 +163,47 @@ std::vector<uint8_t> read_binary(const char* path) {
 struct Accuracy {
     double cos_sim;
     float max_abs;
+    bool has_nonfinite;
 };
 
 Accuracy compare_bf16(const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
+    if (a.size() != b.size()) return {0.0, 0.0f, true};
     double dot = 0.0, na = 0.0, nb = 0.0;
     float max_abs = 0.0f;
+    bool has_nonfinite = false;
     for (size_t i = 0; i < a.size(); ++i) {
         float x = bf16_to_f32(a[i]);
         float y = bf16_to_f32(b[i]);
+        if (!std::isfinite(x) || !std::isfinite(y)) {
+            has_nonfinite = true;
+            continue;
+        }
         dot += static_cast<double>(x) * static_cast<double>(y);
         na += static_cast<double>(x) * static_cast<double>(x);
         nb += static_cast<double>(y) * static_cast<double>(y);
         float d = std::fabs(x - y);
         if (d > max_abs) max_abs = d;
     }
+    if (has_nonfinite) {
+        return {0.0, max_abs, true};
+    }
+    if (na == 0.0 && nb == 0.0) {
+        return {1.0, max_abs, false};
+    }
+    if (na == 0.0 || nb == 0.0) {
+        // One-sided zero norm (e.g., all-zero output vs non-zero ref) must fail!
+        return {0.0, max_abs, false};
+    }
     double denom = std::sqrt(na) * std::sqrt(nb);
-    return {denom > 0.0 ? dot / denom : 1.0, max_abs};
+    double cos_sim = (std::isfinite(denom) && denom > 0.0) ? (dot / denom) : 0.0;
+    if (!std::isfinite(cos_sim)) {
+        return {0.0, max_abs, true};
+    }
+    return {cos_sim, max_abs, false};
+}
+
+inline bool accuracy_ok(const Accuracy& acc, double min_cos = 0.9999) {
+    return !acc.has_nonfinite && std::isfinite(acc.cos_sim) && acc.cos_sim >= min_cos;
 }
 
 // Measure median GPU kernel latency (us) with L2 cache flush before each timed run
@@ -392,7 +417,7 @@ int main(int argc, char** argv) {
 
         int iters = (M <= 192) ? 40 : 20;
         double lt_us = bench_us(cu, stream, dL2, l2_bytes, 5, iters, launch_lt);
-        print_row("cuBLASLt (BF16 ref)", M, N, K, lt_us, {1.0, 0.0f}, lt_us);
+        print_row("cuBLASLt (BF16 ref)", M, N, K, lt_us, {1.0, 0.0f, false}, lt_us);
 
         // Also test cuBLAS GemmEx
         auto launch_cublas = [&]() {
@@ -621,8 +646,9 @@ int main(int argc, char** argv) {
             }
             auto acc_auto = compare_bf16(hOut, hRef);
             print_row(label, M, N, K, auto_us, acc_auto, lt_us);
-            if (acc_auto.cos_sim < 0.9999) {
-                std::fprintf(stderr, "FAIL: auto dispatch accuracy drop cos=%.6f!\n", acc_auto.cos_sim);
+            if (!accuracy_ok(acc_auto)) {
+                std::fprintf(stderr, "FAIL: auto dispatch accuracy drop cos=%.6f nonfinite=%d!\n",
+                             acc_auto.cos_sim, acc_auto.has_nonfinite ? 1 : 0);
                 return 1;
             }
         }
@@ -633,23 +659,46 @@ int main(int argc, char** argv) {
     // Static tactic validator & multi-shape generalization check
     {
         std::printf("\n====================================================================================================\n");
-        std::printf("SM120 Tactic Validator & Multi-Shape Static Dispatch Verification\n");
+        std::printf("SM120 Tactic Validator, Negative Contracts & Multi-Shape Static Dispatch Verification\n");
         std::printf("====================================================================================================\n");
-        // Verify ptxas 13.0+ guard & bounds checks
+        // Verify ptxas 13.0+ guard, div-by-zero safety, instantiated-tactic check, & preconditions
         bool ok_val = true;
+        ok_val &= !rawops::sm120::validate_warp_splitk(0, 8, 256, 6, 8, 2048, 5120);   // bn == 0 safe
+        ok_val &= !rawops::sm120::validate_warp_splitk(16, 8, 0, 6, 8, 2048, 5120);    // bk == 0 safe
+        ok_val &= !rawops::sm120::validate_warp_splitk(32, 16, 256, 3, 8, 2048, 5120); // uninstantiated tactic rejected
         ok_val &= !rawops::sm120::validate_warp_splitk(16, 8, 256, 6, 8, 2048, 512);   // K/BK == 2 rejected
         ok_val &=  rawops::sm120::validate_warp_splitk(16, 8, 128, 5, 8, 2048, 512);   // BK=128 k_tiles=4 ok
         ok_val &= !rawops::sm120::validate_warp_splitk(16, 8, 256, 6, 8, 2040, 5120);  // N%16 != 0 rejected
         ok_val &= !rawops::sm120::validate_warp_splitk(32, 8, 256, 8, 8, 2048, 5120);  // >99KB SMEM rejected
+        // Verify select_sm120_plan negative contracts (odd N, K%8!=0, bad sm_count, M*N overflow)
+        ok_val &= !rawops::sm120::select_sm120_plan(3, 65, 5120, sm_count).valid;
+        ok_val &= !rawops::sm120::select_sm120_plan(32, 2048, 513, sm_count).valid;
+        ok_val &= !rawops::sm120::select_sm120_plan(16, 2048, 5120, 0).valid;
+        ok_val &= !rawops::sm120::select_sm120_plan(16, 2048, 5120, -4).valid;
+        ok_val &= !rawops::sm120::select_sm120_plan(100000, 100000, 5120, sm_count).valid;
+        // Verify compare_bf16 rejects all-zero vs non-zero and NaN
+        {
+            std::vector<uint16_t> z(4, 0);
+            std::vector<uint16_t> nz(4, f32_to_bf16(1.0f));
+            std::vector<uint16_t> nan_v(4, 0x7FC0u);
+            ok_val &= !accuracy_ok(compare_bf16(z, nz));
+            ok_val &= !accuracy_ok(compare_bf16(nz, z));
+            ok_val &= !accuracy_ok(compare_bf16(nan_v, nz));
+            ok_val &= !accuracy_ok(compare_bf16(nz, nan_v));
+            ok_val &=  accuracy_ok(compare_bf16(z, z));
+        }
         if (!ok_val) {
-            std::fprintf(stderr, "FAIL: tactic validator assertions failed!\n");
+            std::fprintf(stderr, "FAIL: tactic validator / negative contract assertions failed!\n");
             return 1;
         }
-        std::printf("  PASS: validate_warp_splitk guards (k_tiles==2, alignment, 99KB SMEM cap)\n");
+        std::printf("  PASS: validator, div-by-zero, instantiated-tactic, negative-shape & NaN/zero-norm guards\n");
 
         struct ExtraShape { int M, N, K; };
         const ExtraShape extra[] = {
             {8,   2048, 512},   // exercises k_tiles==2 fallback from k256 -> k128
+            {8,   2048, 520},   // exercises K%8==0 but K%128!=0 fallback -> L3 SplitK 16x64
+            {16,  2048, 1032},  // exercises K%8==0 but K%128!=0 fallback -> L3 SplitK 16x64
+            {48,  2048, 520},   // exercises medium-M non-128-aligned K fallback -> L3 MMA 64x64
             {6,   4096, 5120},  // wide N -> WSK 32x8 k256 s4
             {16,  4096, 5120},  // M=16 wide N -> WSK 16x16 k256 s5
             {48,  4096, 5120},  // medium M wide N -> 64x64 SplitK
@@ -711,8 +760,9 @@ int main(int argc, char** argv) {
             std::printf("  (%3d,%4d,%4d) %-18s sk=%d | Auto=%6.2fus vs Lt=%6.2fus (%5.1f%%) | cos=%.6f max=%.4f\n",
                         s.M, s.N, s.K, plan.name, plan.split_k, e_auto_us, e_lt_us,
                         (e_lt_us / e_auto_us) * 100.0, acc.cos_sim, acc.max_abs);
-            if (acc.cos_sim < 0.9999) {
-                std::fprintf(stderr, "FAIL: extra shape accuracy drop!\n");
+            if (!accuracy_ok(acc)) {
+                std::fprintf(stderr, "FAIL: extra shape accuracy drop cos=%.6f nonfinite=%d!\n",
+                             acc.cos_sim, acc.has_nonfinite ? 1 : 0);
                 return 1;
             }
             ref.lt_plan_destroy(lp);
