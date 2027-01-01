@@ -275,25 +275,30 @@ int main(int argc, char** argv) {
     check_cu(cu.cuMemcpyHtoD(dA, hA.data(), hA.size() * 2), "h2d A");
     check_cu(cu.cuMemcpyHtoD(dB, hB.data(), hB.size() * 2), "h2d B");
 
-    // [2] Exact bit-level CPU-dequantized MXFP8 verification across WSK (M=1,8,16,32), SplitK (M=64,192), TMA (M=256,512)
-    {
-        const int K_chk = 512, N_chk = 256;
+    // [2] K=512 skips WSK. Cover WSK, Split-K and the 32-tile TMA threshold separately.
+    struct Check { int k, n, max_m; std::vector<int> ms; };
+    const Check checks[] = {
+        {512, 256, 300, {1, 7, 16, 29, 64, 192, 256, 300}},
+        {256, 256, 29, {1, 7, 16, 29}},
+        {1792, 4096, 7, {7}},
+        {1024, 256, 64, {64}},
+        {128, 1024, 512, {512}},
+    };
+    for (const auto& [K_chk, N_chk, rows, ms] : checks) {
         if (rawops_sm120_mxfp8_quantize_bf16(reinterpret_cast<void*>(dA), reinterpret_cast<void*>(dA_fp8),
-                                             reinterpret_cast<void*>(dA_sf), 512, K_chk, st) != 0) return 1;
+                                             reinterpret_cast<void*>(dA_sf), rows, K_chk, st) != 0) return 1;
         if (rawops_sm120_mxfp8_quantize_bf16(reinterpret_cast<void*>(dB), reinterpret_cast<void*>(dB_fp8),
                                              reinterpret_cast<void*>(dB_sf), N_chk, K_chk, st) != 0) return 1;
         check_cu(cu.cuStreamSynchronize(st), "sync quant");
 
-        std::vector<uint8_t> qA(512 * K_chk), sA(512 * (K_chk / 32));
+        std::vector<uint8_t> qA(rows * K_chk), sA(rows * (K_chk / 32));
         std::vector<uint8_t> qB(N_chk * K_chk), sB(N_chk * (K_chk / 32));
         check_cu(cu.cuMemcpyDtoH(qA.data(), dA_fp8, qA.size()), "d2h qA");
         check_cu(cu.cuMemcpyDtoH(sA.data(), dA_sf, sA.size()), "d2h sA");
         check_cu(cu.cuMemcpyDtoH(qB.data(), dB_fp8, qB.size()), "d2h qB");
         check_cu(cu.cuMemcpyDtoH(sB.data(), dB_sf, sB.size()), "d2h sB");
 
-        // Dequantize on CPU to exact FP32 values and check all 3 MXFP8 kernel families!
-        const int chk_ms[] = {1, 7, 16, 29, 64, 192, 256, 300};
-        for (int M : chk_ms) {
+        for (int M : ms) {
             std::vector<uint16_t> cpu_ref((size_t)M * N_chk);
             for (int r = 0; r < M; ++r) {
                 for (int c = 0; c < N_chk; ++c) {
@@ -311,7 +316,6 @@ int main(int argc, char** argv) {
                     cpu_ref[(size_t)r * N_chk + c] = f32_to_bf16(static_cast<float>(sum));
                 }
             }
-            // Note: for M >= 256, also explicitly test TMA path (N_chk=256 -> only 2 tiles, so pass larger N below for TMA)
             int rc = rawops_sm120_mxfp8_gemm(
                 reinterpret_cast<void*>(dA_fp8), reinterpret_cast<void*>(dA_sf),
                 reinterpret_cast<void*>(dB_fp8), reinterpret_cast<void*>(dB_sf),
@@ -322,12 +326,12 @@ int main(int argc, char** argv) {
             check_cu(cu.cuMemcpyDtoH(gpu_out.data(), dC_mx, gpu_out.size() * 2), "d2h mx");
             Acc acc = cmp_bf16(gpu_out, cpu_ref);
             if (acc.bad || acc.cos_sim < 0.99999) {
-                std::fprintf(stderr, "MXFP8 exact ref FAIL M=%d cos=%.6f max=%.6f\n", M, acc.cos_sim, acc.max_abs);
+                std::fprintf(stderr, "MXFP8 ref FAIL M=%d N=%d K=%d cos=%.6f max=%.6f\n", M, N_chk, K_chk, acc.cos_sim, acc.max_abs);
                 return 1;
             }
         }
-        std::printf("[2] MXFP8 exact dequantized FP32 parity (M=1,7,16,29,64,192,256,300): PASS (cos >= 0.99999)\n");
     }
+    std::printf("[2] MXFP8 dequantized CPU parity across WSK, Split-K and TMA: PASS (cos >= 0.99999)\n");
 
     // [3] Non-aligned TMA OOB edge shapes for BF16 + MXFP8 (M=1000, N=2048, K=5120 and M=1024, N=2112, K=5120)
     {

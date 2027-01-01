@@ -14,8 +14,7 @@ extern "C" {
 #define RAWOPS_SM120_ABI_VERSION 1
 
 // Flags for rawops_sm120_*_ex and rawops_sm120_*_workspace_bytes:
-//   STRICT_WS   : if explicit ws != NULL has ws_bytes < needed, return -2 instead of
-//                 falling back to a zero-workspace non-SplitK kernel where available.
+//   STRICT_WS   : both modes return -2 for insufficient explicit Split-K workspace.
 //   DISABLE_TMA : disable TMA (cp.async.bulk.tensor) prefill kernels and use cp.async MMA fallback.
 // Unknown flag bits are rejected (workspace query returns 0, _ex returns -1).
 #define RAWOPS_SM120_FLAG_NONE        0u
@@ -68,7 +67,7 @@ int32_t rawops_sm120_bf16_gemm_ex(
 
 // OCP MXFP8 (E4M3FN + block-32 UE8M0) row-wise quantization from BF16.
 // Quantizes src_bf16[rows, K] into dst_e4m3[rows, K] (uint8_t) and dst_sf_ue8m0[rows, K/32] (uint8_t).
-// Requires: rows > 0, K > 0, (K % 32) == 0.
+// Requires: rows > 0, K > 0, (K % 32) == 0, src_bf16 16B-aligned, dst_e4m3 8B-aligned.
 int32_t rawops_sm120_mxfp8_quantize_bf16(
     const void* src_bf16,
     void* dst_e4m3,

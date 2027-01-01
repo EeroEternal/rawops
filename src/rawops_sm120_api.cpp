@@ -126,7 +126,6 @@ struct CudaDriverApi {
 static CudaDriverApi g_cu;
 
 // Custom cubin override (optional)
-static std::mutex g_cubin_mu;
 static std::vector<uint8_t> g_override_cubin;
 
 struct ContextModule {
@@ -172,11 +171,10 @@ std::shared_ptr<ContextModule> get_context_module() {
     CUdevice dev = -1;
     if (g_cu.cuCtxGetDevice(&dev) != 0 || dev < 0) return nullptr;
 
-    {
-        std::lock_guard<std::mutex> lk(g_mod_mu);
-        for (const auto& m : g_ctx_modules) {
-            if (m->ctx == ctx) return m;
-        }
+    // Keep the override alive through module loading and publish before any override change.
+    std::lock_guard<std::mutex> lk(g_mod_mu);
+    for (const auto& m : g_ctx_modules) {
+        if (m->ctx == ctx) return m;
     }
 
     int sm_count = 0;
@@ -186,12 +184,7 @@ std::shared_ptr<ContextModule> get_context_module() {
 
     const void* cubin_ptr = nullptr;
     std::vector<uint8_t> env_cubin;
-    {
-        std::lock_guard<std::mutex> lk(g_cubin_mu);
-        if (!g_override_cubin.empty()) {
-            cubin_ptr = g_override_cubin.data();
-        }
-    }
+    if (!g_override_cubin.empty()) cubin_ptr = g_override_cubin.data();
     if (!cubin_ptr) {
         const char* env_path = std::getenv("RAWOPS_SM120_CUBIN_PATH");
         if (env_path && env_path[0] != '\0') {
@@ -263,10 +256,6 @@ std::shared_ptr<ContextModule> get_context_module() {
 
     if (!ok) return nullptr;
 
-    std::lock_guard<std::mutex> lk(g_mod_mu);
-    for (const auto& m : g_ctx_modules) {
-        if (m->ctx == ctx) return m;
-    }
     g_ctx_modules.push_back(cm);
     return cm;
 }
@@ -419,14 +408,9 @@ int32_t rawops_sm120_load_cubin(const char* cubin_path) {
     std::vector<uint8_t> buf(sz);
     f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(sz));
     if (!f) return -1;
-    {
-        std::lock_guard<std::mutex> lk(g_cubin_mu);
-        g_override_cubin = std::move(buf);
-    }
-    {
-        std::lock_guard<std::mutex> lk(g_mod_mu);
-        g_ctx_modules.clear();
-    }
+    std::lock_guard<std::mutex> lk(g_mod_mu);
+    g_override_cubin = std::move(buf);
+    g_ctx_modules.clear();
     return 0;
 }
 
