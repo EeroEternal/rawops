@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define RAWOPS_910C_ABI_VERSION 4
+#define RAWOPS_910C_ABI_VERSION 5
 
 // Flags for rawops_910c_hc_down_act_bf16_ex and rawops_910c_hc_down_act_workspace_bytes:
 //   B_NT          : b_nz is FRACTAL_NZ trans_b=0 [N/16, K/16, 16, 16] (contiguous K-bursts)
@@ -121,6 +121,47 @@ int32_t rawops_910c_hc_down_act_bf16_ex(
 int32_t rawops_910c_release_stream_scratch(void* stream);
 int32_t rawops_910c_release_device_scratch(void);
 
+// ABI v5: Zero-SyncAll pure separate AIV_ONLY + AIC_ONLY W8A8 MoE engine on Ascend 910C.
+// Eliminates all 10-11 cross-core SyncAll barriers and MIX scheduling tax.
+// Directly consumes pack_cube_w8a8_nz weights (w13_nz, w2_nz) and writes local BF16 out [T, H]
+// including optional fused (+ shared_partial * shared_gate).
+// Supported decode/verify regime:
+//   1 <= T <= 128, 1 <= top_k <= 16, T * top_k <= 1024, 1 <= E_loc <= 128,
+//   H % 256 == 0 (H <= 4096), I % 128 == 0, (2*I) % 256 == 0, I <= 1024, max_slots >= 256.
+//   max_aic >= 0 (0 defaults to 24, values > 24 are clamped to 24); Stage 1 AIV capacity
+//   requires (2 * cap * 8) >= min(256, min(T * top_k, E_loc + (T * top_k - 1) / 16)).
+//   When has_shared != 0, both shared_partial and shared_gate must be non-null.
+int32_t rawops_910c_moe_w8a8(
+    const void* x,
+    const void* topk_ids,
+    const void* topk_w,
+    const void* shared_partial,
+    const void* shared_gate,
+    const void* w13_nz,
+    const void* w13_sc,
+    const void* w2_nz,
+    const void* w2_sc,
+    void* num_act,
+    void* slot_eid,
+    void* slot_cnt,
+    void* slot_xsc,
+    void* tok_map,
+    void* a13_zz,
+    void* c13_i32,
+    void* a2_zz,
+    void* a2_sc,
+    void* c2_i32,
+    void* out,
+    int32_t T,
+    int32_t H,
+    int32_t I,
+    int32_t e_lo,
+    int32_t E_loc,
+    int32_t top_k,
+    int32_t max_slots,
+    int32_t has_shared,
+    int32_t max_aic,
+    void* stream);
 #ifdef __cplusplus
 }
 #endif

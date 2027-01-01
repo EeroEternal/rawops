@@ -1,0 +1,185 @@
+// Unified Cross-SoC Descriptor C-ABI for rawops (ABI v5).
+// Designed for zero-overhead dlopen / ftlc -fdlopen invocation:
+//   - Every entry point takes <= 2 pointer arguments (well under Linux 15-arg limit).
+//   - Pure C POD structs (passed by pointer only, never by value).
+//   - Zero PyTorch, zero torch_npu, zero aclnn, zero C++ STL ABI coupling.
+
+#pragma once
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define RAWOPS_ABI_VERSION 5u
+
+enum rawops_soc_t {
+    RAWOPS_SOC_UNKNOWN       = 0,
+    RAWOPS_SOC_ASCEND_910B   = 1,
+    RAWOPS_SOC_ASCEND_910C   = 2,
+    RAWOPS_SOC_ASCEND_950PR  = 3,
+    RAWOPS_SOC_NVIDIA_SM120  = 4,
+};
+
+enum rawops_cap_flags_t {
+    RAWOPS_CAP_PROBE             = (1u << 0),
+    RAWOPS_CAP_GEMM_BF16         = (1u << 1),
+    RAWOPS_CAP_GEMM_NZ           = (1u << 2),
+    RAWOPS_CAP_HC_DOWN           = (1u << 3),
+    RAWOPS_CAP_MOE_W8A8          = (1u << 4),
+    RAWOPS_CAP_P2P_AR_HC_RMSNORM = (1u << 5),
+};
+
+#define RAWOPS_P2P_FLAG_SLOT_BYTES   2048ull
+#define RAWOPS_P2P_DATA_BASE_OFF     8192ull
+#define RAWOPS_P2P_DATA_SLOT_BYTES   (8ull * 1024ull * 1024ull)
+#define RAWOPS_P2P_BUF_BYTES         (RAWOPS_P2P_DATA_BASE_OFF + 4ull * RAWOPS_P2P_DATA_SLOT_BYTES)
+#define RAWOPS_P2P_EPOCH_BYTES       4096ull
+
+enum rawops_probe_mode_t {
+    RAWOPS_PROBE_AIV_NOOP     = 0,
+    RAWOPS_PROBE_AIC_NOOP     = 1,
+    RAWOPS_PROBE_MIX_NOOP     = 2,
+    RAWOPS_PROBE_MIX_SYNCALL  = 3,
+    RAWOPS_PROBE_AIV_HBM_COPY = 4,
+    RAWOPS_PROBE_AIV_HBM_READ = 5,
+};
+
+enum rawops_gemm_flags_t {
+    RAWOPS_GEMM_TRANS_B = (1u << 0),
+    RAWOPS_GEMM_B_IS_NZ = (1u << 1),
+    RAWOPS_GEMM_OUT_F32 = (1u << 2),
+};
+
+enum rawops_moe_flags_t {
+    RAWOPS_MOE_HAS_SHARED = (1u << 0),
+};
+
+enum rawops_hc_down_flags_t {
+    RAWOPS_HC_DOWN_B_NT = (1u << 0),  // b_nz_t is FRACTAL_NZ [N/16, K/16, 16, 16] (trans_b=0, 40KB bursts)
+};
+
+typedef struct rawops_info_t {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint32_t soc;
+    uint32_t aic_cores;
+    uint32_t aiv_cores;
+    uint32_t ub_bytes;
+    uint32_t l1_bytes;
+    uint32_t l0c_bytes;
+    uint32_t capabilities;
+    uint32_t reserved;
+    char     soc_name[64];
+} rawops_info_t;
+
+typedef struct rawops_probe_desc_t {
+    uint32_t struct_size;
+    uint32_t flags;
+    const void* src;
+    void*       dst;
+    uint64_t    bytes;
+    int32_t     mode;
+    int32_t     block_dim;
+    int32_t     sync_iters;
+    int32_t     reserved;
+} rawops_probe_desc_t;
+
+typedef struct rawops_gemm_bf16_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* a;
+    const void* b;
+    void*       c;
+    int32_t     M;
+    int32_t     N;
+    int32_t     K;
+    int32_t     max_aic;
+    int32_t     reserved;
+} rawops_gemm_bf16_desc_t;
+
+typedef struct rawops_hc_down_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* a;
+    const void* b_nz_t;
+    void*       low_out;
+    void*       inj_out;
+    void*       ws;
+    int32_t     M;
+    int32_t     N;
+    int32_t     K;
+    int32_t     hc_low;
+    int32_t     max_aic;
+} rawops_hc_down_desc_t;
+
+typedef struct rawops_moe_w8a8_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* x;
+    const void* topk_ids;
+    const void* topk_w;
+    const void* shared_partial;
+    const void* shared_gate;
+    const void* w13_nz;
+    const void* w13_sc;
+    const void* w2_nz;
+    const void* w2_sc;
+    void*       num_act;
+    void*       slot_eid;
+    void*       slot_cnt;
+    void*       slot_xsc;
+    void*       tok_map;
+    void*       a13_zz;
+    void*       c13_i32;
+    void*       a2_zz;
+    void*       a2_sc;
+    void*       c2_i32;
+    void*       out;
+    int32_t     T;
+    int32_t     H;
+    int32_t     I;
+    int32_t     e_lo;
+    int32_t     E_loc;
+    int32_t     top_k;
+    int32_t     max_slots;
+    int32_t     max_aic;
+} rawops_moe_w8a8_desc_t;
+
+typedef struct rawops_p2p_ar_hc_rmsnorm_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;          // bit0=do_rmsnorm
+    const void* local_in;       // [T, H] BF16 local partial sum
+    const void* peer_ptrs;      // [world_size] uint64_t device addresses of per-rank P2P staging bufs
+    void*       epoch_buf;      // [RAWOPS_P2P_EPOCH_BYTES] device int64 epoch state (zero-initialized)
+    void*       hyper_io;       // [T, 4, H] BF16 hyper-connection residual streams (updated in-place)
+    const void* inj;            // [T, 4] BF16 injection gates
+    const void* next_w;         // [4, H] BF16 Gemma RMSNorm weights (optional if !do_rmsnorm)
+    void*       next_h_norm;    // [T, 4, H] BF16 normalized output (optional if !do_rmsnorm)
+    int32_t     T;
+    int32_t     H;
+    int32_t     rank;
+    int32_t     world_size;
+    float       eps;
+    int32_t     max_aiv;
+} rawops_p2p_ar_hc_rmsnorm_desc_t;
+
+// Constraints:
+//   - rawops_moe_w8a8: 1 <= T <= 128, 1 <= top_k <= 16, T * top_k <= 1024, 1 <= E_loc <= 128;
+//     max_aic >= 0 (0 = default 24, clamped to 24) and Stage 1 AIV capacity
+//     2 * cap * 8 >= min(256, min(T * top_k, E_loc + (T * top_k - 1) / 16));
+//     when RAWOPS_MOE_HAS_SHARED is set, both shared_partial and shared_gate must be non-null.
+//   - rawops_p2p_ar_hc_rmsnorm: when world_size > 1, world_size * T * H * 2 <= 8 MiB (P2P slot);
+//     T <= INT32_MAX / 4, H <= 4096, (H % 64) == 0.
+// Unified C-ABI v5 entry points (all <= 2 pointer args, ftlc -fdlopen compatible)
+int32_t rawops_get_info(rawops_info_t* out);
+int32_t rawops_probe(const rawops_probe_desc_t* desc, void* stream);
+int32_t rawops_gemm_bf16(const rawops_gemm_bf16_desc_t* desc, void* stream);
+int32_t rawops_hc_down_act(const rawops_hc_down_desc_t* desc, void* stream);
+int32_t rawops_moe_w8a8(const rawops_moe_w8a8_desc_t* desc, void* stream);
+int32_t rawops_p2p_ar_hc_rmsnorm(const rawops_p2p_ar_hc_rmsnorm_desc_t* desc, void* stream);
+
+#ifdef __cplusplus
+}
+#endif

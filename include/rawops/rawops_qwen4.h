@@ -1,0 +1,462 @@
+// Descriptor C-ABI v6 for Native Zero-PyTorch Qwen3.8-Flash-Next (`qwen4_moe`) on Ascend 910C.
+// Every entry point takes <= 2 pointer arguments (ftlc -fdlopen compatible, pure C POD structs).
+
+#pragma once
+
+#include "rawops/rawops_abi.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define RAWOPS_Q4_ABI_VERSION 1u
+
+// 1. Weight prep: [N, K] BF16 ND -> FRACTAL_NZ
+//    transpose_to_kn == 0 : [K/16, N/16, 16(n0), 16(k0)]  (for RAWOPS_GEMM_TRANS_B | RAWOPS_GEMM_B_IS_NZ)
+//    transpose_to_kn == 1 : [N/16, K/16, 16(k0), 16(n0)]  (for RAWOPS_GEMM_B_IS_NZ, trans_b=0)
+typedef struct rawops_q4_nd_to_nz_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* src_bf16;
+    void*       dst_nz;
+    int32_t     N;
+    int32_t     K;
+    int32_t     transpose_to_kn;
+    int32_t     max_aiv;
+} rawops_q4_nd_to_nz_desc_t;
+
+// 2. Weight prep: [E, N, K] BF16 -> per-row symmetric INT8 zZ fractal [E, N/256, K/KT, 4, 4, KT/32, 16, 32] + [E, N] FP32 scale
+typedef struct rawops_q4_quant_pack_w8a8_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* src_bf16;
+    void*       dst_nz_i8;
+    void*       dst_sc_f32;
+    int32_t     E;
+    int32_t     N;
+    int32_t     K;
+    int32_t     max_aiv;
+    int32_t     reserved;
+} rawops_q4_quant_pack_w8a8_desc_t;
+
+// 3. Token Embedding lookup + 4-stream HC broadcast: tokens_i64[T] -> hyper[T, 4*H] BF16
+typedef struct rawops_q4_embed_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* tokens_i64;
+    const void* embed_w;
+    void*       hyper_out;
+    int32_t     T;
+    int32_t     H;
+    int32_t     vocab_size;
+    int32_t     max_aiv;
+    int32_t     reserved;
+} rawops_q4_embed_desc_t;
+
+// 4. Gather rows: dst[i, :] = src[indices_i64[i], :]
+typedef struct rawops_q4_gather_rows_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* src_bf16;
+    const void* indices_i64;
+    void*       dst_bf16;
+    int32_t     num_out;
+    int32_t     D;
+    int32_t     max_aiv;
+} rawops_q4_gather_rows_desc_t;
+
+// 5. Device token self-bootstrap (STEP_FLAG_DEVICE_TOKENS):
+//    mode == 0: gather tokens_i64[i] = (i < num_seqs) ? slot_last_tok[req_slots[i]] : 0 (for i in [0, bucket))
+//    mode == 1: scatter slot_last_tok[req_slots[i]] = out_tokens_i32[i * 2] (for i in [0, num_seqs))
+typedef struct rawops_q4_dev_tok_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    void*       slot_last_tok_i64;
+    const void* req_slots_i32;
+    void*       tokens_i64;
+    const void* out_tokens_i32;
+    int32_t     num_seqs;
+    int32_t     bucket;
+    int32_t     mode;
+    int32_t     reserved;
+} rawops_q4_dev_tok_desc_t;
+
+// 6. GroupedGemmaRMSNorm: x[T, 4, H], w[4*H] -> out[T, 4, H]
+typedef struct rawops_q4_grouped_rmsnorm_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* x;
+    const void* w;
+    void*       out;
+    int32_t     num_rows;
+    int32_t     H;
+    float       eps;
+    int32_t     max_aiv;
+} rawops_q4_grouped_rmsnorm_desc_t;
+
+// 7. HC Down Activation (fallback for M > 48 or standalone)
+typedef struct rawops_q4_hc_down_vec_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* down_inj;
+    void*       low_out;
+    void*       inj_out;   // optional (NULL if has_inject == 0)
+    int32_t     num_rows;
+    int32_t     stride;
+    int32_t     hc_low;
+    int32_t     max_aiv;
+} rawops_q4_hc_down_vec_desc_t;
+
+// 8. HC Up Mix Mean: up[T, 4, H], h_norm[T, 4, H] -> mixed[T, H]
+typedef struct rawops_q4_hc_up_mix_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* up;
+    const void* h_norm;
+    void*       mixed_out;
+    int32_t     num_rows;
+    int32_t     H;
+    int32_t     max_aiv;
+} rawops_q4_hc_up_mix_desc_t;
+
+// 9. Standalone HC Combine + optional GroupedGemmaRMSNorm (world_size == 1 or post-AR)
+typedef struct rawops_q4_hc_combine_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    void*       hyper;
+    const void* sub_out;
+    const void* inj;
+    const void* next_w;      // optional
+    void*       next_h_norm; // optional
+    int32_t     num_rows;
+    int32_t     H;
+    float       eps;
+    int32_t     max_aiv;
+} rawops_q4_hc_combine_desc_t;
+
+// 10. Standalone P2P AllReduce BF16 (for PLE ple_emb)
+typedef struct rawops_q4_p2p_ar_bf16_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* local_in;
+    const void* peer_ptrs;
+    void*       epoch_buf;
+    void*       out_bf16;
+    int32_t     T;
+    int32_t     H;
+    int32_t     rank;
+    int32_t     world_size;
+    int32_t     max_aiv;
+    int32_t     reserved;
+} rawops_q4_p2p_ar_bf16_desc_t;
+
+// 11. PLE N-gram lookup
+typedef struct rawops_q4_ple_ngram_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* tokens_i64;
+    const void* positions_i32;
+    const void* qsl_i32;
+    const void* req_slots_i32;
+    void*       tok_hist_i64;
+    void*       tok_triples_i64;
+    const void* layer_mult_i64;
+    const void* vocab_sizes_i64;
+    const void* offsets_i64;
+    const void* ngram_shard_bf16;
+    void*       out_emb_bf16;
+    int32_t     num_seqs;
+    int32_t     num_rows;
+    int64_t     row_start;
+    int64_t     row_end;
+    int64_t     eos_id;
+    int32_t     is_decode;
+    int32_t     H;
+    int32_t     max_aiv;
+    int32_t     reserved;
+} rawops_q4_ple_ngram_desc_t;
+
+// 12. PLE signed-sqrt gate + norm
+typedef struct rawops_q4_ple_gate_norm_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* key_raw;
+    const void* val_raw;
+    const void* hyper;
+    const void* norm_key_w;
+    const void* norm_query_w;
+    const void* norm_conv_w;
+    void*       gv_out;
+    void*       gvn_out;
+    int32_t     num_rows;
+    int32_t     H;
+    float       eps;
+    int32_t     max_aiv;
+} rawops_q4_ple_gate_norm_desc_t;
+
+// 13. PLE dilated conv1d + add to hyper
+typedef struct rawops_q4_ple_conv_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* gv;
+    const void* gvn;
+    const void* conv_w;
+    void*       conv_state;
+    void*       hyper;
+    const void* qsl_i32;
+    const void* req_slots_i32;
+    const void* positions_i32;
+    int32_t     num_seqs;
+    int32_t     num_rows;
+    int32_t     hc_hidden;
+    int32_t     is_decode;
+    int32_t     max_aiv;
+    int32_t     reserved;
+} rawops_q4_ple_conv_desc_t;
+
+// 14. GDN causal conv1d
+#define RAWOPS_Q4_GDN_RING4 (1u << 0)
+
+typedef struct rawops_q4_gdn_conv_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* qkvzba;
+    const void* conv_w;
+    void*       conv_states;
+    void*       out_bf16;
+    const void* qsl_i32;
+    const void* req_slots_i32;
+    const void* positions_i32;
+    int32_t     num_seqs;
+    int32_t     num_rows;
+    int32_t     conv_dim;
+    int32_t     proj_dim;
+    int32_t     is_decode;
+    int32_t     max_aiv;
+    int32_t     reserved;
+} rawops_q4_gdn_conv_desc_t;
+
+// 15. GDN delta recurrence + gated RMSNorm (supports zero-SyncAll Dv-split when v_splits in {2,4,8} and y_raw != NULL)
+typedef struct rawops_q4_gdn_rec_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* qkv_conv;
+    const void* qkvzba;
+    void*       ssm_states;
+    const void* a_log;
+    const void* dt_bias;
+    const void* norm_w;
+    void*       out_bf16;
+    const void* qsl_i32;
+    const void* req_slots_i32;
+    const void* positions_i32;
+    void*       y_raw;         // optional [num_rows, n_v * 128] BF16 scratch for v_splits > 1
+    int32_t     num_seqs;
+    int32_t     num_rows;
+    int32_t     n_k;
+    int32_t     n_v;
+    int32_t     conv_dim;
+    int32_t     proj_dim;
+    float       eps;
+    int32_t     gate_is_sigmoid;
+    int32_t     is_decode;
+    int32_t     v_splits;      // 1 = fused single-kernel, 2/4/8 = 48-core pure AIV_ONLY Dv-split
+    int32_t     max_aiv;
+} rawops_q4_gdn_rec_desc_t;
+
+// 15b. Fused GDN Decode (pure AIV_ONLY, Ring4 conv_states):
+//      causal conv1d + SiLU + Q/K L2 norm + decay/beta + 128x128 delta recurrence + gated RMSNorm
+//      in ONE single AIV kernel (zero conv_out HBM round-trip, overlapped S load/store).
+typedef struct rawops_q4_gdn_decode_fused_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* qkvzba;
+    const void* conv_w;
+    void*       conv_states;   // [state_slots, 4, conv_dim] BF16 (Ring4 indexed by pos & 3)
+    void*       ssm_states;    // [state_slots, n_v, 128, 128] FP32
+    const void* a_log;
+    const void* dt_bias;
+    const void* norm_w;
+    void*       out_bf16;
+    const void* req_slots_i32;
+    const void* positions_i32;
+    int32_t     num_seqs;
+    int32_t     n_k;
+    int32_t     n_v;
+    int32_t     conv_dim;
+    int32_t     proj_dim;
+    float       eps;
+    int32_t     gate_is_sigmoid;
+    int32_t     max_aiv;
+} rawops_q4_gdn_decode_fused_desc_t;
+
+// 16. QSA prologue: Q/K/idx_q norm + partial NeoX RoPE(64) + KV scatter + Block-4 idx_k compress
+typedef struct rawops_q4_qsa_prologue_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* qkv_idx;
+    const void* q_norm_w;
+    const void* k_norm_w;
+    const void* idx_q_norm_w;
+    const void* idx_k_norm_w;
+    const void* cos_sin_f32;
+    const void* positions_i32;
+    const void* slot_mapping_i64;
+    const void* qsl_i32;
+    const void* req_slots_i32;
+    void*       q_out;
+    void*       gate_out;
+    void*       idx_q_out;
+    void*       k_cache;
+    void*       v_cache;
+    void*       idx_k_tails;
+    void*       idx_k_comp_cache;
+    int32_t     num_rows;
+    int32_t     num_seqs;
+    int32_t     n_q;
+    int32_t     n_kv;
+    int64_t     kv_head_stride;
+    int32_t     qkv_idx_dim;
+    float       eps;
+    int32_t     is_decode;
+    int32_t     max_aiv;
+} rawops_q4_qsa_prologue_desc_t;
+
+// 17. QSA Paged GQA (dense or sparse, optional Split-K)
+typedef struct rawops_q4_qsa_gqa_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* q;
+    const void* gate;
+    const void* k_cache;
+    const void* v_cache;
+    const void* block_table_i32;
+    const void* positions_i32;
+    const void* tok_to_seq_i32;
+    const void* sparse_blks_i32; // optional (NULL = dense)
+    void*       part_o_f32;      // optional (required if num_splits > 1)
+    void*       part_m_f32;
+    void*       part_l_f32;
+    void*       out_bf16;
+    int32_t     num_rows;
+    int32_t     Hq;
+    int32_t     max_pages;
+    int32_t     max_sparse_blks;
+    int32_t     num_splits;
+    float       sm_scale;
+    int32_t     max_aiv;
+    int32_t     reserved;
+} rawops_q4_qsa_gqa_desc_t;
+
+// 18. MoE Router FP32 softmax + Top-K renorm + Shared Expert Gate/SwiGLU
+typedef struct rawops_q4_router_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* router_shared;
+    void*       topk_w_f32;
+    void*       topk_ids_i32;
+    void*       shared_gate_f32;
+    void*       shared_act_bf16;
+    int32_t     num_rows;
+    int32_t     num_experts;
+    int32_t     top_k;
+    int32_t     sh_inter;
+    int32_t     row_stride;
+    int32_t     max_aiv;
+} rawops_q4_router_desc_t;
+
+// 19. TP Greedy Top-2 Argmax across world_size ranks via P2P staging buffer
+typedef struct rawops_q4_tp_top2_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* local_logits_bf16; // [T, vocab_per_rank] BF16
+    const void* peer_ptrs;         // [world_size] uint64_t P2P staging pointers
+    void*       epoch_buf;         // [RAWOPS_P2P_EPOCH_BYTES]
+    void*       local_pack_buf;    // [T * 8] int32_t (32B aligned per row)
+    void*       out_tokens_i32;    // [T, 2] int32_t
+    void*       out_logprobs_u32;  // [T, 2] uint32_t (IEEE-754 float bits of top-2 logits)
+    int32_t     T;
+    int32_t     vocab_per_rank;
+    int32_t     rank;
+    int32_t     world_size;
+    int32_t     max_aiv;
+    int32_t     reserved;
+} rawops_q4_tp_top2_desc_t;
+
+// 20. QSA Long-Context Block-4 Sparse Indexer: idx_q + idx_k_comp -> scores_f32 -> topk sparse_blks_i32
+typedef struct rawops_q4_qsa_sparse_idx_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* idx_q;           // [num_rows, 4, 128] BF16
+    const void* idx_k_comp;      // [num_pages, 4, 128] BF16
+    const void* block_table_i32; // [num_seqs, max_pages] I32
+    const void* positions_i32;   // [num_rows] I32
+    const void* tok_to_seq_i32;  // [num_rows] I32
+    void*       scores_f32;      // [num_rows, max_blks] FP32 scratch
+    void*       sparse_blks_i32; // [num_rows, topk_blks] I32 output
+    int32_t     num_rows;
+    int32_t     max_pages;
+    int32_t     max_blks;        // >= topk_blks (e.g. 1024..8192)
+    int32_t     topk_blks;       // <= 512 (512 for 2048 budget / 4)
+    int32_t     max_aiv;
+    int32_t     reserved;
+} rawops_q4_qsa_sparse_idx_desc_t;
+
+// 21. Distributed TP Top-128 Candidate + Full-Vocab Partition Prep (for exact stochastic/penalty/mask sampling)
+//     Each row packs 264 int32s (1056 bytes, 32B aligned = 528 BF16 elems for P2P push):
+//       [0..127] = top-128 logits (f32 bits), [128..255] = global token IDs,
+//       [256] = local_max (f32 bits), [257] = local_sum_exp (f32 bits), [258..263] = 0
+#define RAWOPS_Q4_SAMPLE_TOPK       128
+#define RAWOPS_Q4_SAMPLE_PACK_WORDS 264
+
+typedef struct rawops_q4_tp_sample_prep_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;             // bit0=has_penalty, bit1=has_logit_mask
+    const void* local_logits_bf16; // [T, vocab_per_rank] BF16
+    const void* temps_f32;         // [T] FP32 (<=0 means greedy, skips sum_exp pass)
+    const void* pen_cols_i32;      // optional [T, max_pen] local col indices in [0, vocab_per_rank)
+    const void* pen_vals_f32;      // optional [T, max_pen] precomputed (freq*cnt + pres) penalties
+    const void* pen_cnt_i32;       // optional [T] number of local penalty entries per row
+    const void* mask_flags_u8;     // optional [T] uint8 (non-zero activates logit mask for row)
+    const void* mask_bits_u32;     // optional [T, mask_stride_words] uint32 bitmask
+    const void* peer_ptrs;         // [world_size] uint64_t P2P staging pointers
+    void*       epoch_buf;         // [RAWOPS_P2P_EPOCH_BYTES]
+    void*       local_pack_buf;    // [T, RAWOPS_Q4_SAMPLE_PACK_WORDS] int32_t
+    void*       gathered_out_buf;  // [T, world_size, RAWOPS_Q4_SAMPLE_PACK_WORDS] int32_t
+    int32_t     T;
+    int32_t     vocab_per_rank;
+    int32_t     max_pen;
+    int32_t     mask_stride_words;
+    int32_t     rank;
+    int32_t     world_size;
+    int32_t     max_aiv;
+    int32_t     reserved;
+} rawops_q4_tp_sample_prep_desc_t;
+
+// C-ABI v6 entry points (all <= 2 pointer args)
+int32_t rawops_q4_bf16_nd_to_nz(const rawops_q4_nd_to_nz_desc_t* desc, void* stream);
+int32_t rawops_q4_quant_pack_w8a8_nz(const rawops_q4_quant_pack_w8a8_desc_t* desc, void* stream);
+int32_t rawops_q4_embed_hc_expand(const rawops_q4_embed_desc_t* desc, void* stream);
+int32_t rawops_q4_gather_rows_bf16(const rawops_q4_gather_rows_desc_t* desc, void* stream);
+int32_t rawops_q4_device_tokens(const rawops_q4_dev_tok_desc_t* desc, void* stream);
+int32_t rawops_q4_grouped_rmsnorm(const rawops_q4_grouped_rmsnorm_desc_t* desc, void* stream);
+int32_t rawops_q4_hc_down_act_vec(const rawops_q4_hc_down_vec_desc_t* desc, void* stream);
+int32_t rawops_q4_hc_up_mix_mean(const rawops_q4_hc_up_mix_desc_t* desc, void* stream);
+int32_t rawops_q4_hc_combine_rmsnorm(const rawops_q4_hc_combine_desc_t* desc, void* stream);
+int32_t rawops_q4_p2p_ar_bf16(const rawops_q4_p2p_ar_bf16_desc_t* desc, void* stream);
+int32_t rawops_q4_ple_ngram_lookup(const rawops_q4_ple_ngram_desc_t* desc, void* stream);
+int32_t rawops_q4_ple_gate_norm(const rawops_q4_ple_gate_norm_desc_t* desc, void* stream);
+int32_t rawops_q4_ple_dilated_conv1d_add(const rawops_q4_ple_conv_desc_t* desc, void* stream);
+int32_t rawops_q4_gdn_conv1d(const rawops_q4_gdn_conv_desc_t* desc, void* stream);
+int32_t rawops_q4_gdn_recurrence(const rawops_q4_gdn_rec_desc_t* desc, void* stream);
+int32_t rawops_q4_gdn_decode_fused(const rawops_q4_gdn_decode_fused_desc_t* desc, void* stream);
+int32_t rawops_q4_qsa_prologue(const rawops_q4_qsa_prologue_desc_t* desc, void* stream);
+int32_t rawops_q4_qsa_paged_gqa(const rawops_q4_qsa_gqa_desc_t* desc, void* stream);
+int32_t rawops_q4_router_topk_shared(const rawops_q4_router_desc_t* desc, void* stream);
+int32_t rawops_q4_tp_top2_argmax(const rawops_q4_tp_top2_desc_t* desc, void* stream);
+int32_t rawops_q4_qsa_sparse_idx(const rawops_q4_qsa_sparse_idx_desc_t* desc, void* stream);
+int32_t rawops_q4_tp_sample_prep(const rawops_q4_tp_sample_prep_desc_t* desc, void* stream);
+
+#ifdef __cplusplus
+}
+#endif
