@@ -39,6 +39,10 @@ endif()
 ascendc_library(rawops_910c_kernels STATIC
     src/raw_cube_gemm.cpp
     src/raw_aiv_hc.cpp
+    src/raw_cube_moe.cpp
+    src/raw_aiv_moe.cpp
+    src/raw_910c_probe.cpp
+    src/raw_910c_p2p.cpp
 )
 
 # Reusable static C-ABI library (for embedding directly into parent libs like libxengine_ascend_ops.so)
@@ -59,8 +63,10 @@ target_compile_options(rawops_910c_static PRIVATE -O3 -fPIC)
 
 # Standalone C-ABI shared library (for dlopen / ctypes loading; EXCLUDE_FROM_ALL when embedded)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    option(RAWOPS_BUILD_QWEN4 "Build full Qwen4 native C-ABI shared library (librawops_qwen4_910c.so)" ON)
     add_library(rawops_910c SHARED src/rawops_910c_api.cpp)
 else()
+    option(RAWOPS_BUILD_QWEN4 "Build full Qwen4 native C-ABI shared library (librawops_qwen4_910c.so)" OFF)
     add_library(rawops_910c SHARED EXCLUDE_FROM_ALL src/rawops_910c_api.cpp)
 endif()
 target_include_directories(rawops_910c
@@ -83,6 +89,40 @@ target_link_libraries(rawops_910c PRIVATE
     ${CMAKE_DL_LIBS}
 )
 target_compile_options(rawops_910c PRIVATE -O3 -fPIC)
+
+if(RAWOPS_BUILD_QWEN4)
+    ascendc_library(rawops_qwen4_910c_kernels STATIC
+        src/raw_910c_qwen4_util.cpp
+        src/qwen4_ascend_kernels.cpp
+    )
+    add_library(rawops_qwen4_910c SHARED
+        src/rawops_910c_api.cpp
+        src/rawops_qwen4_910c_api.cpp
+    )
+    target_include_directories(rawops_qwen4_910c
+        PUBLIC
+            ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        PRIVATE
+            ${CMAKE_CURRENT_BINARY_DIR}/include/rawops_910c_kernels
+            ${CMAKE_CURRENT_BINARY_DIR}/include/rawops_qwen4_910c_kernels
+            ${CMAKE_BINARY_DIR}/include/rawops_910c_kernels
+            ${CMAKE_BINARY_DIR}/include/rawops_qwen4_910c_kernels
+            ${ASCEND_CANN_PACKAGE_PATH}/include
+            ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/include
+    )
+    target_link_directories(rawops_qwen4_910c PRIVATE
+        ${ASCEND_CANN_PACKAGE_PATH}/lib64
+        ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/lib64
+    )
+    target_link_libraries(rawops_qwen4_910c PRIVATE
+        rawops_910c_kernels
+        rawops_qwen4_910c_kernels
+        ascendcl
+        runtime
+        ${CMAKE_DL_LIBS}
+    )
+    target_compile_options(rawops_qwen4_910c PRIVATE -O3 -fPIC)
+endif()
 
 # Optional benchmark library (includes baseline + high-level tuned + aclnnMm ref)
 if(RAWOPS_BUILD_BENCH)

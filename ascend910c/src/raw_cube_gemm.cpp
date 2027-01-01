@@ -1011,6 +1011,178 @@ extern "C" __global__ __aicore__ void raw_910c_cube_128x256_k256_nz_nt(
     run_raw_cube_gemm<128, 256, 256, 64, 1, 8, false, true>(a_gm, b_gm, c_gm, M, N, K);
 }
 
+// --- Pure AIC_ONLY 1-Wave Single-K-Burst FRACTAL_NZ (trans_b=0) for wide-N small-K (e.g. hc_up N=10240, K=320) ---
+template <int32_t BM, int32_t BN, int32_t BK_L1, int32_t BK_L0>
+__aicore__ inline void run_raw_cube_1wave_k1_nz_nt(
+    GM_ADDR a_gm,
+    GM_ADDR b_gm,
+    GM_ADDR c_gm,
+    int32_t M,
+    int32_t N,
+    int32_t K)
+{
+    int32_t bid = static_cast<int32_t>(AscendC::GetBlockIdx());
+    int32_t nblocks = static_cast<int32_t>(AscendC::GetBlockNum());
+    int32_t m_tiles = (M + BM - 1) / BM;
+    int32_t n_tiles = (N + BN - 1) / BN;
+    int32_t total_tiles = m_tiles * n_tiles;
+    if (bid >= total_tiles || K > BK_L1) return;
+
+    constexpr int32_t BM_BLKS = BM / 16;
+    constexpr int32_t BN_BLKS = BN / 16;
+    constexpr int32_t KL0_BLKS = BK_L0 / 16;
+
+    AscendC::TPipe pipe;
+    AscendC::TQue<AscendC::QuePosition::A1, 1> inQA1;
+    AscendC::TQue<AscendC::QuePosition::B1, 1> inQB1;
+    AscendC::TQue<AscendC::QuePosition::A2, 2> inQA2;
+    AscendC::TQue<AscendC::QuePosition::B2, 2> inQB2;
+    AscendC::TQue<AscendC::QuePosition::CO1, 1> outQCO1;
+
+    pipe.InitBuffer(inQA1, 1, BM * BK_L1 * sizeof(bfloat16_t));
+    pipe.InitBuffer(inQB1, 1, BK_L1 * BN * sizeof(bfloat16_t));
+    pipe.InitBuffer(inQA2, 2, BM * BK_L0 * sizeof(bfloat16_t));
+    pipe.InitBuffer(inQB2, 2, BK_L0 * BN * sizeof(bfloat16_t));
+    pipe.InitBuffer(outQCO1, 1, BM * BN * sizeof(float));
+
+    AscendC::GlobalTensor<bfloat16_t> aG, bG, cG;
+    aG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a_gm));
+    bG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(b_gm));
+    cG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(c_gm));
+
+    int32_t k_blks = K >> 4;
+    int32_t n_subs = (K + BK_L0 - 1) / BK_L0;
+
+    AscendC::LoadData2DParams ldpA;
+    ldpA.startIndex = 0;
+    ldpA.repeatTimes = static_cast<uint8_t>(KL0_BLKS);
+    ldpA.srcStride = static_cast<uint16_t>(BM_BLKS);
+    ldpA.dstGap = 0;
+    ldpA.ifTranspose = false;
+
+    AscendC::LoadData2DParams ldpB;
+    ldpB.startIndex = 0;
+    ldpB.repeatTimes = static_cast<uint8_t>(BN_BLKS);
+    ldpB.srcStride = static_cast<uint16_t>(k_blks);
+    ldpB.dstGap = 0;
+    ldpB.ifTranspose = true;
+
+    for (int32_t tid = bid; tid < total_tiles; tid += nblocks) {
+        int32_t mt = tid / n_tiles;
+        int32_t nt = tid % n_tiles;
+        int32_t m0 = mt * BM;
+        int32_t n0 = nt * BN;
+        int32_t cur_m = (M - m0 > BM) ? BM : (M - m0);
+        int32_t cur_n = (N - n0 > BN) ? BN : (N - n0);
+        int32_t cur_n_blks = cur_n >> 4;
+
+        auto aL1W = inQA1.AllocTensor<bfloat16_t>();
+        AscendC::Nd2NzParams pA;
+        pA.ndNum = 1;
+        pA.nValue = static_cast<uint16_t>(cur_m);
+        pA.dValue = static_cast<uint16_t>(K);
+        pA.srcNdMatrixStride = 0;
+        pA.srcDValue = static_cast<uint16_t>(K);
+        pA.dstNzC0Stride = static_cast<uint16_t>(BM);
+        pA.dstNzNStride = 1;
+        pA.dstNzMatrixStride = 0;
+        AscendC::DataCopy(aL1W, aG[static_cast<int64_t>(m0) * K], pA);
+        inQA1.EnQue(aL1W);
+
+        auto bL1W = inQB1.AllocTensor<bfloat16_t>();
+        AscendC::DataCopyParams cpB;
+        cpB.blockCount = 1;
+        cpB.blockLen = static_cast<uint16_t>(cur_n_blks * k_blks * 16);
+        cpB.srcStride = 0;
+        cpB.dstStride = 0;
+        int64_t b_off = static_cast<int64_t>(n0 >> 4) * k_blks * 256;
+        AscendC::DataCopy(bL1W, bG[b_off], cpB);
+        inQB1.EnQue(bL1W);
+
+        auto aL1 = inQA1.DeQue<bfloat16_t>();
+        auto bL1 = inQB1.DeQue<bfloat16_t>();
+        auto l0c = outQCO1.AllocTensor<float>();
+
+        AscendC::LoadData2DParams curLdpB = ldpB;
+        curLdpB.repeatTimes = static_cast<uint8_t>(cur_n_blks);
+
+        for (int32_t ks = 0; ks < n_subs; ++ks) {
+            int32_t sub_k = K - ks * BK_L0;
+            if (sub_k > BK_L0) sub_k = BK_L0;
+            int32_t sub_k_blks = (sub_k + 15) >> 4;
+            int32_t c0_blk = ks * KL0_BLKS;
+
+            auto l0a = inQA2.AllocTensor<bfloat16_t>();
+            AscendC::LoadData2DParams curLdpA = ldpA;
+            curLdpA.repeatTimes = static_cast<uint8_t>(sub_k_blks);
+            #pragma unroll
+            for (int32_t rm = 0; rm < BM_BLKS; ++rm) {
+                AscendC::LoadData(
+                    l0a[rm * sub_k_blks * 256],
+                    aL1[(c0_blk * BM_BLKS + rm) * 256],
+                    curLdpA);
+            }
+            inQA2.EnQue(l0a);
+
+            auto l0b = inQB2.AllocTensor<bfloat16_t>();
+            for (int32_t rk = 0; rk < sub_k_blks; ++rk) {
+                AscendC::LoadData(
+                    l0b[rk * BN_BLKS * 256],
+                    bL1[(c0_blk + rk) * 256],
+                    curLdpB);
+            }
+            inQB2.EnQue(l0b);
+
+            auto l0aC = inQA2.DeQue<bfloat16_t>();
+            auto l0bC = inQB2.DeQue<bfloat16_t>();
+
+            AscendC::MmadParams mp;
+            mp.m = static_cast<uint16_t>(BM);
+            mp.n = static_cast<uint16_t>(BN);
+            mp.k = static_cast<uint16_t>(sub_k);
+            mp.cmatrixInitVal = (ks == 0);
+            mp.cmatrixSource = false;
+            AscendC::Mmad(l0c, l0aC, l0bC, mp);
+
+            inQA2.FreeTensor(l0aC);
+            inQB2.FreeTensor(l0bC);
+        }
+
+        inQA1.FreeTensor(aL1);
+        inQB1.FreeTensor(bL1);
+
+        outQCO1.EnQue(l0c);
+        auto l0cOut = outQCO1.DeQue<float>();
+        AscendC::FixpipeParamsV220 fp;
+        fp.nSize = static_cast<uint16_t>(cur_n);
+        fp.mSize = static_cast<uint16_t>(cur_m);
+        fp.srcStride = static_cast<uint16_t>(BM);
+        fp.dstStride = static_cast<uint32_t>(N);
+        fp.quantPre = QuantMode_t::F322BF16;
+        fp.ndNum = 1;
+        fp.srcNdStride = 0;
+        fp.dstNdStride = 0;
+        AscendC::Fixpipe(cG[static_cast<int64_t>(m0) * N + n0], l0cOut, fp);
+        outQCO1.FreeTensor(l0cOut);
+    }
+}
+
+extern "C" __global__ __aicore__ void raw_910c_cube_16x448_k320_nz_nt(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_1wave_k1_nz_nt<16, 448, 320, 32>(a_gm, b_gm, c_gm, M, N, K);
+}
+
+extern "C" __global__ __aicore__ void raw_910c_cube_32x448_k320_nz_nt(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR c_gm, int32_t M, int32_t N, int32_t K)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_1wave_k1_nz_nt<32, 448, 320, 32>(a_gm, b_gm, c_gm, M, N, K);
+}
+
 // --- Pure AIC_ONLY 2-Way Split-K FRACTAL_NZ (trans_b=1) -> FP32 partials [2, M, N] ---
 extern "C" __global__ __aicore__ void raw_910c_cube_splitk2_16x32_k1280_nz_t(
     GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR ws_fp32_gm, int32_t M, int32_t N, int32_t K)

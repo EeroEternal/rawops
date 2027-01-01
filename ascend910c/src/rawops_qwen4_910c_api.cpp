@@ -1,0 +1,502 @@
+// Pure C-ABI v6 dispatcher for Native Zero-PyTorch Qwen3.8-Flash-Next on Ascend 910C.
+// Wraps qwen4_ascend_kernels.cpp + raw_910c_qwen4_util.cpp + raw_910c_p2p.cpp.
+
+#include "rawops/rawops_qwen4.h"
+#include "acl/acl.h"
+
+#include "aclrtlaunch_raw_910c_q4_bf16_nd_to_nz.h"
+#include "aclrtlaunch_raw_910c_q4_quant_pack_w8a8_nz.h"
+#include "aclrtlaunch_raw_910c_q4_embed_hc_expand.h"
+#include "aclrtlaunch_raw_910c_q4_gather_rows_bf16.h"
+#include "aclrtlaunch_raw_910c_q4_device_tokens.h"
+#include "aclrtlaunch_raw_910c_q4_p2p_ar_reduce_bf16.h"
+#include "aclrtlaunch_raw_910c_q4_bf16_top2_pack.h"
+#include "aclrtlaunch_raw_910c_q4_tp_top2_reduce.h"
+#include "aclrtlaunch_raw_910c_q4_gdn_recurrence_splitv.h"
+#include "aclrtlaunch_raw_910c_q4_topk512_i32.h"
+#include "aclrtlaunch_raw_910c_q4_local_sample_topk128.h"
+#include "aclrtlaunch_raw_910c_q4_p2p_gather_sample_pack.h"
+#include "aclrtlaunch_raw_910c_p2p_ar_push_sync.h"
+
+#include "aclrtlaunch_qwen4_grouped_gemma_rmsnorm.h"
+#include "aclrtlaunch_qwen4_grouped_gemma_rmsnorm_prefill.h"
+#include "aclrtlaunch_qwen4_hc_down_act.h"
+#include "aclrtlaunch_qwen4_hc_down_act_prefill.h"
+#include "aclrtlaunch_qwen4_hc_up_mix_mean.h"
+#include "aclrtlaunch_qwen4_hc_up_mix_mean_prefill.h"
+#include "aclrtlaunch_qwen4_hc_combine_and_rmsnorm.h"
+#include "aclrtlaunch_qwen4_hc_combine_and_rmsnorm_prefill.h"
+#include "aclrtlaunch_qwen4_ple_hist_advance.h"
+#include "aclrtlaunch_qwen4_ple_hist_advance_prefill_fwd.h"
+#include "aclrtlaunch_qwen4_ple_hist_advance_prefill_state.h"
+#include "aclrtlaunch_qwen4_ple_ngram_gather.h"
+#include "aclrtlaunch_qwen4_ple_signed_sqrt_gate_norm.h"
+#include "aclrtlaunch_qwen4_ple_dilated_conv1d_add.h"
+#include "aclrtlaunch_qwen4_ple_dilated_conv1d_add_prefill_fwd.h"
+#include "aclrtlaunch_qwen4_ple_dilated_conv1d_add_prefill_state.h"
+#include "aclrtlaunch_qwen4_gdn_conv1d.h"
+#include "aclrtlaunch_qwen4_gdn_conv1d_prefill_fwd.h"
+#include "aclrtlaunch_qwen4_gdn_conv1d_prefill_state.h"
+#include "aclrtlaunch_qwen4_gdn_delta_recurrence_gated_norm.h"
+#include "aclrtlaunch_qwen4_gdn_rmsnorm_gated.h"
+#include "aclrtlaunch_qwen4_qsa_qkv_norm_rope_scatter.h"
+#include "aclrtlaunch_qwen4_qsa_qkv_norm_rope_scatter_prefill.h"
+#include "aclrtlaunch_qwen4_qsa_idx_k_compress.h"
+#include "aclrtlaunch_qwen4_qsa_idx_k_compress_prefill_fwd.h"
+#include "aclrtlaunch_qwen4_qsa_idx_k_compress_prefill_tail.h"
+#include "aclrtlaunch_qwen4_qsa_idx_score.h"
+#include "aclrtlaunch_qwen4_qsa_paged_gqa_fwd.h"
+#include "aclrtlaunch_qwen4_qsa_paged_gqa_splitk.h"
+#include "aclrtlaunch_qwen4_qsa_paged_gqa_splitk_reduce.h"
+#include "aclrtlaunch_qwen4_router_softmax_topk8_shared.h"
+#include "aclrtlaunch_qwen4_router_softmax_topk8_shared_prefill.h"
+
+namespace {
+
+inline uint32_t q4_clamp_aiv(int64_t tasks, int32_t max_aiv) {
+    int32_t cap = (max_aiv > 0) ? max_aiv : 48;
+    if (tasks <= 0) return 1u;
+    return static_cast<uint32_t>(tasks < cap ? tasks : cap);
+}
+
+inline void* mut(const void* p) { return const_cast<void*>(p); }
+
+}  // namespace
+
+extern "C" {
+
+int32_t rawops_q4_bf16_nd_to_nz(const rawops_q4_nd_to_nz_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d) || !d->src_bf16 || !d->dst_nz) return -1;
+    if (d->N <= 0 || d->K <= 0 || (d->N & 15) != 0 || (d->K & 15) != 0) return -1;
+    int64_t k_tiles = ((d->K >> 4) + 15) / 16;
+    uint32_t bd = q4_clamp_aiv(static_cast<int64_t>(d->N >> 4) * k_tiles, d->max_aiv);
+    ACLRT_LAUNCH_KERNEL(raw_910c_q4_bf16_nd_to_nz)(
+        bd, reinterpret_cast<aclrtStream>(stream),
+        mut(d->src_bf16), d->dst_nz, d->N, d->K, d->transpose_to_kn);
+    return 0;
+}
+
+int32_t rawops_q4_quant_pack_w8a8_nz(const rawops_q4_quant_pack_w8a8_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d) || !d->src_bf16 || !d->dst_nz_i8 || !d->dst_sc_f32) return -1;
+    if (d->E <= 0 || d->N <= 0 || d->K <= 0 || (d->N & 255) != 0 || (d->K & 127) != 0) return -1;
+    uint32_t bd = q4_clamp_aiv(static_cast<int64_t>(d->E) * (d->N >> 4), d->max_aiv);
+    ACLRT_LAUNCH_KERNEL(raw_910c_q4_quant_pack_w8a8_nz)(
+        bd, reinterpret_cast<aclrtStream>(stream),
+        mut(d->src_bf16), d->dst_nz_i8, d->dst_sc_f32, d->E, d->N, d->K);
+    return 0;
+}
+
+int32_t rawops_q4_embed_hc_expand(const rawops_q4_embed_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d) || !d->tokens_i64 || !d->embed_w || !d->hyper_out) return -1;
+    if (d->T <= 0 || d->H <= 0) return -1;
+    uint32_t bd = q4_clamp_aiv(d->T, d->max_aiv);
+    ACLRT_LAUNCH_KERNEL(raw_910c_q4_embed_hc_expand)(
+        bd, reinterpret_cast<aclrtStream>(stream),
+        mut(d->tokens_i64), mut(d->embed_w), d->hyper_out, d->T, d->H, d->vocab_size);
+    return 0;
+}
+
+int32_t rawops_q4_gather_rows_bf16(const rawops_q4_gather_rows_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d) || !d->src_bf16 || !d->indices_i64 || !d->dst_bf16) return -1;
+    if (d->num_out <= 0 || d->D <= 0) return -1;
+    uint32_t bd = q4_clamp_aiv(d->num_out, d->max_aiv);
+    ACLRT_LAUNCH_KERNEL(raw_910c_q4_gather_rows_bf16)(
+        bd, reinterpret_cast<aclrtStream>(stream),
+        mut(d->src_bf16), mut(d->indices_i64), d->dst_bf16, d->num_out, d->D);
+    return 0;
+}
+
+int32_t rawops_q4_device_tokens(const rawops_q4_dev_tok_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d) || !d->slot_last_tok_i64 || !d->req_slots_i32) return -1;
+    if (d->num_seqs <= 0) return 0;
+    ACLRT_LAUNCH_KERNEL(raw_910c_q4_device_tokens)(
+        1u, reinterpret_cast<aclrtStream>(stream),
+        d->slot_last_tok_i64, mut(d->req_slots_i32), d->tokens_i64, mut(d->out_tokens_i32),
+        d->num_seqs, d->bucket, d->mode);
+    return 0;
+}
+
+int32_t rawops_q4_grouped_rmsnorm(const rawops_q4_grouped_rmsnorm_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d) || !d->x || !d->w || !d->out) return -1;
+    if (d->num_rows <= 0 || d->H <= 0) return 0;
+    auto st = reinterpret_cast<aclrtStream>(stream);
+    uint32_t bd = q4_clamp_aiv(static_cast<int64_t>(d->num_rows) * 4, d->max_aiv);
+    if (d->num_rows >= 64 && d->H <= 2560 && (d->H & 15) == 0) {
+        ACLRT_LAUNCH_KERNEL(qwen4_grouped_gemma_rmsnorm_prefill)(
+            bd, st, mut(d->x), mut(d->w), d->out, d->num_rows, d->H, d->eps);
+    } else {
+        ACLRT_LAUNCH_KERNEL(qwen4_grouped_gemma_rmsnorm)(
+            bd, st, mut(d->x), mut(d->w), d->out, d->num_rows, d->H, d->eps);
+    }
+    return 0;
+}
+
+int32_t rawops_q4_hc_down_act_vec(const rawops_q4_hc_down_vec_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d) || !d->down_inj || !d->low_out) return -1;
+    if (d->num_rows <= 0 || d->hc_low <= 0) return 0;
+    auto st = reinterpret_cast<aclrtStream>(stream);
+    if (d->num_rows >= 32 && d->hc_low <= 320 && (d->hc_low & 15) == 0 && d->stride >= d->hc_low) {
+        uint32_t bd = q4_clamp_aiv((d->num_rows + 7) / 8, d->max_aiv);
+        ACLRT_LAUNCH_KERNEL(qwen4_hc_down_act_prefill)(
+            bd, st, mut(d->down_inj), d->low_out, d->inj_out, d->num_rows, d->stride, d->hc_low);
+    } else {
+        uint32_t bd = q4_clamp_aiv(d->num_rows, d->max_aiv);
+        ACLRT_LAUNCH_KERNEL(qwen4_hc_down_act)(
+            bd, st, mut(d->down_inj), d->low_out, d->inj_out, d->num_rows, d->stride, d->hc_low);
+    }
+    return 0;
+}
+
+int32_t rawops_q4_hc_up_mix_mean(const rawops_q4_hc_up_mix_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d) || !d->up || !d->h_norm || !d->mixed_out) return -1;
+    if (d->num_rows <= 0 || d->H <= 0) return 0;
+    auto st = reinterpret_cast<aclrtStream>(stream);
+    if (d->num_rows >= 16 && d->H <= 2560 && (d->H & 31) == 0) {
+        uint32_t bd = q4_clamp_aiv(static_cast<int64_t>(d->num_rows) * 2, d->max_aiv);
+        ACLRT_LAUNCH_KERNEL(qwen4_hc_up_mix_mean_prefill)(
+            bd, st, mut(d->up), mut(d->h_norm), d->mixed_out, d->num_rows, d->H);
+    } else {
+        uint32_t bd = q4_clamp_aiv(static_cast<int64_t>(d->num_rows) * (d->H / 256), d->max_aiv);
+        ACLRT_LAUNCH_KERNEL(qwen4_hc_up_mix_mean)(
+            bd, st, mut(d->up), mut(d->h_norm), d->mixed_out, d->num_rows, d->H);
+    }
+    return 0;
+}
+
+int32_t rawops_q4_hc_combine_rmsnorm(const rawops_q4_hc_combine_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d) || !d->hyper || !d->sub_out || !d->inj) return -1;
+    if (d->num_rows <= 0 || d->H <= 0) return 0;
+    auto st = reinterpret_cast<aclrtStream>(stream);
+    if (d->num_rows >= 24 && d->H <= 2560 && (d->H & 63) == 0) {
+        uint32_t bd = q4_clamp_aiv(d->num_rows, d->max_aiv);
+        ACLRT_LAUNCH_KERNEL(qwen4_hc_combine_and_rmsnorm_prefill)(
+            bd, st, d->hyper, mut(d->sub_out), mut(d->inj), mut(d->next_w), d->next_h_norm,
+            d->num_rows, d->H, d->eps);
+    } else {
+        uint32_t bd = q4_clamp_aiv(static_cast<int64_t>(d->num_rows) * 4, d->max_aiv);
+        ACLRT_LAUNCH_KERNEL(qwen4_hc_combine_and_rmsnorm)(
+            bd, st, d->hyper, mut(d->sub_out), mut(d->inj), mut(d->next_w), d->next_h_norm,
+            d->num_rows, d->H, d->eps);
+    }
+    return 0;
+}
+
+int32_t rawops_q4_p2p_ar_bf16(const rawops_q4_p2p_ar_bf16_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d) || !d->local_in || !d->out_bf16) return -1;
+    if (d->T <= 0 || d->H <= 0) return 0;
+    auto st = reinterpret_cast<aclrtStream>(stream);
+    if (d->world_size > 1) {
+        if (!d->peer_ptrs || !d->epoch_buf) return -1;
+        ACLRT_LAUNCH_KERNEL(raw_910c_p2p_ar_push_sync)(
+            static_cast<uint32_t>(d->world_size), st,
+            mut(d->local_in), mut(d->peer_ptrs), d->epoch_buf,
+            d->T, d->H, d->rank, d->world_size);
+    }
+    uint32_t bd = q4_clamp_aiv(d->T, d->max_aiv);
+    ACLRT_LAUNCH_KERNEL(raw_910c_q4_p2p_ar_reduce_bf16)(
+        bd, st, mut(d->local_in), mut(d->peer_ptrs), d->epoch_buf, d->out_bf16,
+        d->T, d->H, d->rank, d->world_size);
+    return 0;
+}
+
+int32_t rawops_q4_ple_ngram_lookup(const rawops_q4_ple_ngram_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d)) return -1;
+    if (d->num_seqs <= 0 || d->num_rows <= 0 || d->H <= 0) return 0;
+    auto st = reinterpret_cast<aclrtStream>(stream);
+    uint32_t bd_tiles = q4_clamp_aiv((d->num_rows + 31) / 32, d->max_aiv);
+    uint32_t bd_seqs  = q4_clamp_aiv(d->num_seqs, d->max_aiv);
+    uint32_t bd_rows  = q4_clamp_aiv(d->num_rows, d->max_aiv);
+    if (!d->is_decode && d->num_rows >= 32 && d->num_seqs <= 512) {
+        ACLRT_LAUNCH_KERNEL(qwen4_ple_hist_advance_prefill_fwd)(
+            bd_tiles, st, mut(d->tokens_i64), mut(d->positions_i32), mut(d->qsl_i32),
+            mut(d->req_slots_i32), d->tok_hist_i64, d->tok_triples_i64,
+            d->num_seqs, d->num_rows, d->eos_id);
+        ACLRT_LAUNCH_KERNEL(qwen4_ple_hist_advance_prefill_state)(
+            bd_seqs, st, mut(d->tokens_i64), mut(d->positions_i32), mut(d->qsl_i32),
+            mut(d->req_slots_i32), d->tok_hist_i64, d->num_seqs, d->eos_id);
+    } else {
+        ACLRT_LAUNCH_KERNEL(qwen4_ple_hist_advance)(
+            bd_seqs, st, mut(d->tokens_i64), mut(d->positions_i32), mut(d->qsl_i32),
+            mut(d->req_slots_i32), d->tok_hist_i64, nullptr, d->tok_triples_i64,
+            d->num_seqs, d->eos_id, d->is_decode, 0);
+    }
+    ACLRT_LAUNCH_KERNEL(qwen4_ple_ngram_gather)(
+        bd_rows, st, d->tok_triples_i64, mut(d->layer_mult_i64), mut(d->vocab_sizes_i64),
+        mut(d->offsets_i64), mut(d->ngram_shard_bf16), d->out_emb_bf16,
+        d->num_rows, d->row_start, d->row_end, d->H);
+    return 0;
+}
+
+int32_t rawops_q4_ple_gate_norm(const rawops_q4_ple_gate_norm_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d)) return -1;
+    if (d->num_rows <= 0 || d->H <= 0) return 0;
+    int64_t total_tasks = (d->num_rows >= 32 && d->H <= 2048)
+        ? static_cast<int64_t>(d->num_rows)
+        : (static_cast<int64_t>(d->num_rows) * 4);
+    uint32_t bd = q4_clamp_aiv(total_tasks, d->max_aiv);
+    ACLRT_LAUNCH_KERNEL(qwen4_ple_signed_sqrt_gate_norm)(
+        bd, reinterpret_cast<aclrtStream>(stream),
+        mut(d->key_raw), mut(d->val_raw), mut(d->hyper),
+        mut(d->norm_key_w), mut(d->norm_query_w), mut(d->norm_conv_w),
+        d->gv_out, d->gvn_out, d->num_rows, d->H, d->eps);
+    return 0;
+}
+
+int32_t rawops_q4_ple_dilated_conv1d_add(const rawops_q4_ple_conv_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d)) return -1;
+    if (d->num_seqs <= 0 || d->hc_hidden <= 0) return 0;
+    auto st = reinterpret_cast<aclrtStream>(stream);
+    int64_t n_chunks = d->hc_hidden / 1024;
+    if (!d->is_decode && d->num_rows >= 16) {
+        uint32_t bd_tiles = q4_clamp_aiv(static_cast<int64_t>((d->num_rows + 3) / 4) * n_chunks, d->max_aiv);
+        uint32_t bd_state = q4_clamp_aiv(static_cast<int64_t>(d->num_seqs) * n_chunks, d->max_aiv);
+        ACLRT_LAUNCH_KERNEL(qwen4_ple_dilated_conv1d_add_prefill_fwd)(
+            bd_tiles, st, mut(d->gv), mut(d->gvn), mut(d->conv_w), d->conv_state, d->hyper,
+            mut(d->qsl_i32), mut(d->req_slots_i32), mut(d->positions_i32),
+            d->num_seqs, d->num_rows, d->hc_hidden);
+        ACLRT_LAUNCH_KERNEL(qwen4_ple_dilated_conv1d_add_prefill_state)(
+            bd_state, st, mut(d->gvn), d->conv_state,
+            mut(d->qsl_i32), mut(d->req_slots_i32), mut(d->positions_i32),
+            d->num_seqs, d->hc_hidden);
+    } else {
+        uint32_t bd = q4_clamp_aiv(static_cast<int64_t>(d->num_seqs) * n_chunks, d->max_aiv);
+        ACLRT_LAUNCH_KERNEL(qwen4_ple_dilated_conv1d_add)(
+            bd, st, mut(d->gv), mut(d->gvn), mut(d->conv_w), d->conv_state, nullptr, d->hyper,
+            mut(d->qsl_i32), mut(d->req_slots_i32), mut(d->positions_i32),
+            d->num_seqs, d->hc_hidden, d->is_decode, 0);
+    }
+    return 0;
+}
+
+int32_t rawops_q4_gdn_conv1d(const rawops_q4_gdn_conv_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d)) return -1;
+    if (d->num_seqs <= 0 || d->conv_dim <= 0) return 0;
+    auto st = reinterpret_cast<aclrtStream>(stream);
+    if (!d->is_decode && d->num_rows >= 16) {
+        int32_t chunk = ((d->conv_dim % 1280) == 0)
+            ? 1280
+            : (((d->conv_dim % 640) == 0) ? 640 : (((d->conv_dim % 512) == 0) ? 512 : 256));
+        int32_t n_chunks = d->conv_dim / chunk;
+        uint32_t bd_tiles = q4_clamp_aiv(static_cast<int64_t>((d->num_rows + 7) / 8) * n_chunks, d->max_aiv);
+        uint32_t bd_state = q4_clamp_aiv(static_cast<int64_t>(d->num_seqs) * n_chunks, d->max_aiv);
+        ACLRT_LAUNCH_KERNEL(qwen4_gdn_conv1d_prefill_fwd)(
+            bd_tiles, st, mut(d->qkvzba), mut(d->conv_w), d->conv_states, d->out_bf16,
+            mut(d->qsl_i32), mut(d->req_slots_i32), mut(d->positions_i32),
+            d->num_seqs, d->num_rows, d->conv_dim, d->proj_dim);
+        ACLRT_LAUNCH_KERNEL(qwen4_gdn_conv1d_prefill_state)(
+            bd_state, st, mut(d->qkvzba), d->conv_states,
+            mut(d->qsl_i32), mut(d->req_slots_i32), mut(d->positions_i32),
+            nullptr, nullptr, nullptr, d->num_seqs, 0, d->conv_dim, d->proj_dim);
+    } else {
+        int32_t n_chunks = d->conv_dim / 256;
+        uint32_t bd = q4_clamp_aiv(static_cast<int64_t>(d->num_seqs) * n_chunks, d->max_aiv);
+        ACLRT_LAUNCH_KERNEL(qwen4_gdn_conv1d)(
+            bd, st, mut(d->qkvzba), mut(d->conv_w), d->conv_states, nullptr, d->out_bf16,
+            mut(d->qsl_i32), mut(d->req_slots_i32), mut(d->positions_i32),
+            d->num_seqs, d->conv_dim, d->proj_dim, d->is_decode, 0);
+    }
+    return 0;
+}
+
+int32_t rawops_q4_gdn_recurrence(const rawops_q4_gdn_rec_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d)) return -1;
+    if (d->num_seqs <= 0 || d->n_v <= 0) return 0;
+    auto st = reinterpret_cast<aclrtStream>(stream);
+    int32_t vs = d->v_splits;
+    if ((vs == 2 || vs == 4 || vs == 8) && d->y_raw != nullptr && d->num_rows > 0) {
+        uint32_t bd_rec = q4_clamp_aiv(static_cast<int64_t>(d->num_seqs) * d->n_v * vs, d->max_aiv);
+        ACLRT_LAUNCH_KERNEL(raw_910c_q4_gdn_recurrence_splitv)(
+            bd_rec, st,
+            mut(d->qkv_conv), mut(d->qkvzba), d->ssm_states,
+            mut(d->a_log), mut(d->dt_bias), d->y_raw,
+            mut(d->qsl_i32), mut(d->req_slots_i32), mut(d->positions_i32),
+            d->num_seqs, d->n_k, d->n_v, d->conv_dim, d->proj_dim,
+            d->is_decode, vs);
+        uint32_t bd_norm = q4_clamp_aiv(static_cast<int64_t>(d->num_rows) * d->n_v, d->max_aiv);
+        ACLRT_LAUNCH_KERNEL(qwen4_gdn_rmsnorm_gated)(
+            bd_norm, st,
+            d->y_raw, mut(d->qkvzba), mut(d->norm_w), d->out_bf16,
+            d->num_rows, d->n_v, d->conv_dim, d->proj_dim,
+            d->eps, d->gate_is_sigmoid);
+        return 0;
+    }
+    uint32_t bd = q4_clamp_aiv(static_cast<int64_t>(d->num_seqs) * d->n_v, d->max_aiv);
+    ACLRT_LAUNCH_KERNEL(qwen4_gdn_delta_recurrence_gated_norm)(
+        bd, st,
+        mut(d->qkv_conv), mut(d->qkvzba), d->ssm_states, nullptr, nullptr,
+        mut(d->a_log), mut(d->dt_bias), mut(d->norm_w), d->out_bf16,
+        mut(d->qsl_i32), mut(d->req_slots_i32), mut(d->positions_i32),
+        d->num_seqs, d->n_k, d->n_v, d->conv_dim, d->proj_dim,
+        d->eps, d->gate_is_sigmoid, d->is_decode, 0);
+    return 0;
+}
+
+int32_t rawops_q4_qsa_prologue(const rawops_q4_qsa_prologue_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d)) return -1;
+    if (d->num_rows <= 0 || d->num_seqs <= 0) return 0;
+    auto st = reinterpret_cast<aclrtStream>(stream);
+    int32_t idx_k_col_off = d->n_q * 512 + d->n_kv * 512 + 512;
+    bool use_qsa_pf = (d->num_rows >= 32 && d->n_q >= 1 && d->n_q <= 4 &&
+                       d->n_kv >= 1 && d->n_kv <= 2 &&
+                       d->qkv_idx_dim > 0 && d->qkv_idx_dim <= 3072 && (d->qkv_idx_dim % 16) == 0);
+    if (use_qsa_pf) {
+        uint32_t bd = q4_clamp_aiv((d->num_rows + 3) / 4, d->max_aiv);
+        ACLRT_LAUNCH_KERNEL(qwen4_qsa_qkv_norm_rope_scatter_prefill)(
+            bd, st, mut(d->qkv_idx), mut(d->q_norm_w), mut(d->k_norm_w), mut(d->idx_q_norm_w),
+            mut(d->cos_sin_f32), mut(d->positions_i32), mut(d->slot_mapping_i64),
+            d->q_out, d->gate_out, d->idx_q_out, d->k_cache, d->v_cache,
+            d->num_rows, d->n_q, d->n_kv, d->kv_head_stride, d->qkv_idx_dim, d->eps);
+    } else {
+        uint32_t bd = q4_clamp_aiv(d->num_rows, d->max_aiv);
+        ACLRT_LAUNCH_KERNEL(qwen4_qsa_qkv_norm_rope_scatter)(
+            bd, st, mut(d->qkv_idx), mut(d->q_norm_w), mut(d->k_norm_w), mut(d->idx_q_norm_w),
+            mut(d->cos_sin_f32), mut(d->positions_i32), mut(d->slot_mapping_i64),
+            d->q_out, d->gate_out, d->idx_q_out, d->k_cache, d->v_cache,
+            d->num_rows, d->n_q, d->n_kv, d->kv_head_stride, d->qkv_idx_dim, d->eps);
+    }
+    if (!d->is_decode && d->num_rows >= 32 && d->num_seqs <= 512) {
+        uint32_t bd_tiles = q4_clamp_aiv((d->num_rows + 15) / 16, d->max_aiv);
+        uint32_t bd_seqs  = q4_clamp_aiv(d->num_seqs, d->max_aiv);
+        ACLRT_LAUNCH_KERNEL(qwen4_qsa_idx_k_compress_prefill_fwd)(
+            bd_tiles, st, mut(d->qkv_idx), mut(d->idx_k_norm_w), mut(d->cos_sin_f32),
+            mut(d->positions_i32), mut(d->slot_mapping_i64), mut(d->qsl_i32), mut(d->req_slots_i32),
+            d->idx_k_tails, d->idx_k_comp_cache,
+            d->num_seqs, d->num_rows, d->qkv_idx_dim, idx_k_col_off, d->eps);
+        ACLRT_LAUNCH_KERNEL(qwen4_qsa_idx_k_compress_prefill_tail)(
+            bd_seqs, st, mut(d->qkv_idx), mut(d->positions_i32), mut(d->slot_mapping_i64),
+            mut(d->qsl_i32), mut(d->req_slots_i32), d->idx_k_tails,
+            d->num_seqs, d->qkv_idx_dim, idx_k_col_off);
+    } else {
+        uint32_t bd_seqs = q4_clamp_aiv(d->num_seqs, d->max_aiv);
+        ACLRT_LAUNCH_KERNEL(qwen4_qsa_idx_k_compress)(
+            bd_seqs, st, mut(d->qkv_idx), mut(d->idx_k_norm_w), mut(d->cos_sin_f32),
+            mut(d->positions_i32), mut(d->slot_mapping_i64), mut(d->qsl_i32), mut(d->req_slots_i32),
+            d->idx_k_tails, nullptr, d->idx_k_comp_cache,
+            d->num_seqs, d->qkv_idx_dim, idx_k_col_off, d->eps, d->is_decode, 0);
+    }
+    return 0;
+}
+
+int32_t rawops_q4_qsa_paged_gqa(const rawops_q4_qsa_gqa_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d)) return -1;
+    if (d->num_rows <= 0 || d->Hq <= 0) return 0;
+    auto st = reinterpret_cast<aclrtStream>(stream);
+    if (d->num_splits > 1 && d->part_o_f32 && d->part_m_f32 && d->part_l_f32) {
+        uint32_t bd_red = q4_clamp_aiv(static_cast<int64_t>(d->num_rows) * d->Hq, d->max_aiv);
+        ACLRT_LAUNCH_KERNEL(qwen4_qsa_paged_gqa_splitk)(
+            static_cast<uint32_t>(d->num_rows * d->num_splits), st,
+            mut(d->q), mut(d->k_cache), mut(d->v_cache), mut(d->block_table_i32),
+            mut(d->positions_i32), mut(d->tok_to_seq_i32), mut(d->sparse_blks_i32),
+            d->part_o_f32, d->part_m_f32, d->part_l_f32,
+            d->num_rows, d->Hq, d->max_pages, d->max_sparse_blks, d->num_splits, d->sm_scale);
+        ACLRT_LAUNCH_KERNEL(qwen4_qsa_paged_gqa_splitk_reduce)(
+            bd_red, st, d->part_o_f32, d->part_m_f32, d->part_l_f32,
+            mut(d->gate), d->out_bf16, d->num_rows, d->Hq, d->num_splits);
+    } else {
+        uint32_t bd = q4_clamp_aiv(d->num_rows, d->max_aiv);
+        ACLRT_LAUNCH_KERNEL(qwen4_qsa_paged_gqa_fwd)(
+            bd, st, mut(d->q), mut(d->gate), mut(d->k_cache), mut(d->v_cache),
+            mut(d->block_table_i32), mut(d->positions_i32), mut(d->tok_to_seq_i32),
+            mut(d->sparse_blks_i32), d->out_bf16,
+            d->num_rows, d->Hq, d->max_pages, d->max_sparse_blks, d->sm_scale);
+    }
+    return 0;
+}
+
+int32_t rawops_q4_router_topk_shared(const rawops_q4_router_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d)) return -1;
+    if (d->num_rows <= 0) return 0;
+    auto st = reinterpret_cast<aclrtStream>(stream);
+    if (((d->num_experts == 256 && d->num_rows >= 768) ||
+         (d->num_experts == 512 && d->num_rows > 512)) &&
+        d->top_k > 0 && d->top_k <= 16 && d->sh_inter > 0 && d->sh_inter <= 640 &&
+        d->row_stride >= d->num_experts + 1 + 2 * d->sh_inter && d->row_stride <= 1024) {
+        uint32_t bd = q4_clamp_aiv((d->num_rows + 1) / 2, d->max_aiv);
+        ACLRT_LAUNCH_KERNEL(qwen4_router_softmax_topk8_shared_prefill)(
+            bd, st, mut(d->router_shared), d->topk_w_f32, d->topk_ids_i32,
+            d->shared_gate_f32, d->shared_act_bf16,
+            d->num_rows, d->num_experts, d->top_k, d->sh_inter, d->row_stride);
+    } else {
+        uint32_t bd = q4_clamp_aiv(d->num_rows, d->max_aiv);
+        ACLRT_LAUNCH_KERNEL(qwen4_router_softmax_topk8_shared)(
+            bd, st, mut(d->router_shared), d->topk_w_f32, d->topk_ids_i32,
+            d->shared_gate_f32, d->shared_act_bf16,
+            d->num_rows, d->num_experts, d->top_k, d->sh_inter, d->row_stride);
+    }
+    return 0;
+}
+
+int32_t rawops_q4_tp_top2_argmax(const rawops_q4_tp_top2_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d)) return -1;
+    if (!d->local_logits_bf16 || !d->local_pack_buf || !d->out_tokens_i32 || !d->out_logprobs_u32) return -1;
+    if (d->T <= 0 || d->vocab_per_rank < 16) return -1;
+    auto st = reinterpret_cast<aclrtStream>(stream);
+    uint32_t bd = q4_clamp_aiv(d->T, d->max_aiv);
+    ACLRT_LAUNCH_KERNEL(raw_910c_q4_bf16_top2_pack)(
+        bd, st, mut(d->local_logits_bf16), d->local_pack_buf,
+        d->T, d->vocab_per_rank, d->rank * d->vocab_per_rank);
+    if (d->world_size > 1) {
+        if (!d->peer_ptrs || !d->epoch_buf) return -1;
+        // Each row is 8 int32 = 32 bytes = 16 BF16 elements (matches raw_910c_p2p_ar_push_sync H=16)
+        ACLRT_LAUNCH_KERNEL(raw_910c_p2p_ar_push_sync)(
+            static_cast<uint32_t>(d->world_size), st,
+            d->local_pack_buf, mut(d->peer_ptrs), d->epoch_buf,
+            d->T, 16, d->rank, d->world_size);
+    }
+    ACLRT_LAUNCH_KERNEL(raw_910c_q4_tp_top2_reduce)(
+        bd, st, d->local_pack_buf, mut(d->peer_ptrs), d->epoch_buf,
+        d->out_tokens_i32, d->out_logprobs_u32,
+        d->T, d->rank, d->world_size);
+    return 0;
+}
+
+int32_t rawops_q4_qsa_sparse_idx(const rawops_q4_qsa_sparse_idx_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d)) return -1;
+    if (!d->idx_q || !d->idx_k_comp || !d->block_table_i32 || !d->positions_i32 ||
+        !d->tok_to_seq_i32 || !d->scores_f32 || !d->sparse_blks_i32) return -1;
+    if (d->num_rows <= 0 || d->max_blks <= 0 || d->topk_blks <= 0 || d->topk_blks > 512) return -1;
+    auto st = reinterpret_cast<aclrtStream>(stream);
+    int64_t n_tiles = (d->max_blks + 63) / 64;
+    uint32_t bd_sc = q4_clamp_aiv(static_cast<int64_t>(d->num_rows) * n_tiles, d->max_aiv);
+    ACLRT_LAUNCH_KERNEL(qwen4_qsa_idx_score)(
+        bd_sc, st,
+        mut(d->idx_q), mut(d->idx_k_comp), mut(d->block_table_i32),
+        mut(d->positions_i32), mut(d->tok_to_seq_i32), nullptr,
+        d->scores_f32, d->num_rows, d->max_pages, d->max_blks, 0);
+    uint32_t bd_tk = q4_clamp_aiv(d->num_rows, d->max_aiv);
+    ACLRT_LAUNCH_KERNEL(raw_910c_q4_topk512_i32)(
+        bd_tk, st, d->scores_f32, d->sparse_blks_i32, d->num_rows, d->max_blks, d->topk_blks);
+    return 0;
+}
+
+int32_t rawops_q4_tp_sample_prep(const rawops_q4_tp_sample_prep_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d)) return -1;
+    if (!d->local_logits_bf16 || !d->temps_f32 || !d->local_pack_buf || !d->gathered_out_buf) return -1;
+    if (d->T <= 0 || d->vocab_per_rank < 16 || d->world_size <= 0) return -1;
+    auto st = reinterpret_cast<aclrtStream>(stream);
+    uint32_t bd_loc = q4_clamp_aiv(d->T, d->max_aiv);
+    ACLRT_LAUNCH_KERNEL(raw_910c_q4_local_sample_topk128)(
+        bd_loc, st,
+        mut(d->local_logits_bf16), mut(d->temps_f32),
+        mut(d->pen_cols_i32), mut(d->pen_vals_f32), mut(d->pen_cnt_i32),
+        mut(d->mask_flags_u8), mut(d->mask_bits_u32),
+        d->local_pack_buf,
+        d->T, d->vocab_per_rank, d->rank * d->vocab_per_rank,
+        d->max_pen, d->mask_stride_words, static_cast<int32_t>(d->flags));
+    if (d->world_size > 1) {
+        if (!d->peer_ptrs || !d->epoch_buf) return -1;
+        // RAWOPS_Q4_SAMPLE_PACK_WORDS = 264 int32 = 1056 bytes = 528 BF16 elements
+        ACLRT_LAUNCH_KERNEL(raw_910c_p2p_ar_push_sync)(
+            static_cast<uint32_t>(d->world_size), st,
+            d->local_pack_buf, mut(d->peer_ptrs), d->epoch_buf,
+            d->T, RAWOPS_Q4_SAMPLE_PACK_WORDS * 2, d->rank, d->world_size);
+    }
+    uint32_t bd_g = q4_clamp_aiv(static_cast<int64_t>(d->T) * d->world_size, d->max_aiv);
+    ACLRT_LAUNCH_KERNEL(raw_910c_q4_p2p_gather_sample_pack)(
+        bd_g, st,
+        d->local_pack_buf, mut(d->peer_ptrs), d->epoch_buf, d->gathered_out_buf,
+        d->T, RAWOPS_Q4_SAMPLE_PACK_WORDS, d->rank, d->world_size);
+    return 0;
+}
+
+}  // extern "C"
