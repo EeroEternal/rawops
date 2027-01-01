@@ -590,7 +590,7 @@ int32_t rawops_q4_qsa_sparse_idx_cube(const rawops_q4_qsa_sparse_idx_cube_desc_t
     if ((d->flags & ~RAWOPS_Q4_IDX_CUBE_GROUP_Q) != 0u) return -1;
     if (d->num_rows < 0 || d->num_rows > (INT32_MAX - 48)) return -1;
     if (d->max_pages <= 0 || d->max_pages > (INT32_MAX / 4)) return -1;
-    if (d->max_blks <= 0 || d->max_blks > (INT32_MAX - 128)) return -1;
+    if (d->max_blks <= 0 || d->max_blks > (INT32_MAX - 511)) return -1;
     if (d->topk_blks <= 0 || d->topk_blks > 512 || d->topk_blks > d->max_blks) return -1;
     if (d->max_aic < 0 || d->max_aiv < 0) return -1;
     if (d->num_rows == 0) return 0;

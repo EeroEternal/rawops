@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <vector>
 
 namespace {
@@ -161,7 +162,86 @@ struct IdxTestCtx {
             std::fprintf(stderr, "FAIL %s: max_abs=%.6f > tol=%.6f\n", name, max_abs, tol);
             return false;
         }
-        std::printf("  PASS %-28s (rows=%3d blks=%4d max_abs=%.6f)\n", name, rows, max_blks, max_abs);
+
+        // Also validate sparse_blks_i32 Top-K output per row
+        size_t n_sb = static_cast<size_t>(rows) * topk_blks;
+        std::vector<int32_t> sbc(n_sb);
+        acl_check_ok(aclrtMemcpy(sbc.data(), n_sb * 4, d_sb_c, n_sb * 4, ACL_MEMCPY_DEVICE_TO_HOST), "D2H sbc");
+
+        const int64_t cap_blks = std::min<int64_t>(static_cast<int64_t>(max_pages_override) * 4, max_blks);
+        std::vector<uint8_t> seen(static_cast<size_t>(max_blks), 0);
+        std::vector<float> row_sc(static_cast<size_t>(max_blks));
+        std::vector<float> sel_sc(static_cast<size_t>(topk_blks));
+        for (int32_t r = 0; r < rows; ++r) {
+            int64_t pos_r = static_cast<int64_t>(hpos[r]);
+            int32_t vis = 0;
+            if (pos_r >= 0) {
+                int64_t vb = (pos_r + 1) >> 2;
+                if (vb > cap_blks) vb = cap_blks;
+                vis = static_cast<int32_t>(vb);
+            }
+            const int32_t* sb_row = sbc.data() + static_cast<size_t>(r) * topk_blks;
+            const float* sc_row = sc.data() + static_cast<size_t>(r) * max_blks;
+            const float* sa_row = sa.data() + static_cast<size_t>(r) * max_blks;
+
+            std::fill(seen.begin(), seen.end(), 0);
+            int32_t vis_hit = 0;
+            for (int32_t j = 0; j < topk_blks; ++j) {
+                int32_t id = sb_row[j];
+                if (id < 0 || id >= max_blks) {
+                    std::fprintf(stderr, "FAIL %s: row %d topk[%d]=%d out of [0,%d)\n", name, r, j, id, max_blks);
+                    return false;
+                }
+                if (seen[id]) {
+                    std::fprintf(stderr, "FAIL %s: row %d duplicate topk id=%d\n", name, r, id);
+                    return false;
+                }
+                seen[id] = 1;
+                if (id < vis) {
+                    ++vis_hit;
+                } else if (vis >= topk_blks) {
+                    std::fprintf(stderr, "FAIL %s: row %d selected masked id=%d (vis=%d topk=%d)\n",
+                                 name, r, id, vis, topk_blks);
+                    return false;
+                } else if (sc_row[id] >= -1.0e20f) {
+                    std::fprintf(stderr, "FAIL %s: row %d pad id=%d has unmasked score %g\n",
+                                 name, r, id, sc_row[id]);
+                    return false;
+                }
+                sel_sc[j] = sc_row[id];
+            }
+            if (vis < topk_blks) {
+                if (vis_hit != vis) {
+                    std::fprintf(stderr, "FAIL %s: row %d missed visible blocks (%d/%d)\n",
+                                 name, r, vis_hit, vis);
+                    return false;
+                }
+            } else {
+                // Compare selected scores (sorted desc) against true top-k of sc_row & sa_row
+                std::sort(sel_sc.begin(), sel_sc.end(), std::greater<float>());
+                std::copy(sc_row, sc_row + vis, row_sc.begin());
+                std::partial_sort(row_sc.begin(), row_sc.begin() + topk_blks, row_sc.begin() + vis,
+                                  std::greater<float>());
+                for (int32_t j = 0; j < topk_blks; ++j) {
+                    if (std::fabs(sel_sc[j] - row_sc[j]) > 1.0e-5f) {
+                        std::fprintf(stderr, "FAIL %s: row %d topk score[%d]=%g != ref_cube=%g\n",
+                                     name, r, j, sel_sc[j], row_sc[j]);
+                        return false;
+                    }
+                }
+                std::copy(sa_row, sa_row + vis, row_sc.begin());
+                std::partial_sort(row_sc.begin(), row_sc.begin() + topk_blks, row_sc.begin() + vis,
+                                  std::greater<float>());
+                for (int32_t j = 0; j < topk_blks; ++j) {
+                    if (std::fabs(sel_sc[j] - row_sc[j]) > tol) {
+                        std::fprintf(stderr, "FAIL %s: row %d topk score[%d]=%g != ref_aiv=%g (tol=%g)\n",
+                                     name, r, j, sel_sc[j], row_sc[j], tol);
+                        return false;
+                    }
+                }
+            }
+        }
+        std::printf("  PASS %-28s (rows=%3d blks=%4d topk=%3d max_abs=%.6f)\n", name, rows, max_blks, topk_blks, max_abs);
         return true;
     }
 };
@@ -192,8 +272,10 @@ int main() {
         if (rawops_q4_qsa_sparse_idx_cube(&d, ctx.stream) != -1) return 1;
         d.max_pages = (INT32_MAX / 4) + 1;
         if (rawops_q4_qsa_sparse_idx_cube(&d, ctx.stream) != -1) return 1;
-        d.max_pages = 16; d.max_blks = INT32_MAX - 127;
+        d.max_pages = 16; d.max_blks = INT32_MAX - 510;
         if (rawops_q4_qsa_sparse_idx_cube(&d, ctx.stream) != -1) return 1;
+        d.max_blks = INT32_MAX - 511; d.topk_blks = 16;
+        if (rawops_q4_qsa_sparse_idx_cube(&d, ctx.stream) != 0) return 1;
         d.max_blks = 64; d.topk_blks = 65;
         if (rawops_q4_qsa_sparse_idx_cube(&d, ctx.stream) != -1) return 1;
         d.topk_blks = 513; d.max_blks = 1024;
@@ -218,13 +300,22 @@ int main() {
     // [2] Prefill causal scoring
     std::printf("[2] Prefill causal scoring (GROUP_Q)\n");
     {
-        for (int32_t blks : {67, 128, 300, 1024, 2048}) {
+        for (int32_t blks : {67, 128, 300, 513, 1024, 1025, 2048}) {
             int32_t R = 73;
             std::vector<int32_t> pos(R), tts(R, 0);
             for (int i = 0; i < R; ++i) pos[i] = i * 11;
             char nm[64];
             std::snprintf(nm, sizeof(nm), "prefill_R73_blks%d", blks);
             if (!ctx.check_case(nm, R, blks, std::min(blks, 512), pos, tts, RAWOPS_Q4_IDX_CUBE_GROUP_Q)) return 1;
+        }
+        // Non-aligned multi-row cases with vis > topk (513 and 1025 blocks)
+        for (int32_t blks : {513, 1025}) {
+            int32_t R = 37;
+            std::vector<int32_t> pos(R), tts(R, 0);
+            for (int i = 0; i < R; ++i) pos[i] = blks * 4 - 1 - (R - 1 - i) * 3;
+            char nm[64];
+            std::snprintf(nm, sizeof(nm), "prefill_full_blks%d", blks);
+            if (!ctx.check_case(nm, R, blks, 512, pos, tts, RAWOPS_Q4_IDX_CUBE_GROUP_Q)) return 1;
         }
         // Mixed sequences + dummy pos=-1 + small pos < 3 (vis_blks=0)
         std::vector<int32_t> pos = {-1, 0, 2, 3, 15, 200, 500, 1200, 0, 4, 8, 12, 16, 20, 24, 28, 32};

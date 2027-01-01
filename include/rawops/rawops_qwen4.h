@@ -451,7 +451,7 @@ typedef struct rawops_q4_qsa_sparse_idx_desc_t {
 // 20b. Cube-Accelerated MIX_AIC_1_2 QSA Long-Context Block-4 Sparse Indexer
 //      Contract:
 //        - 0 <= num_rows <= INT32_MAX - 48 (0 is a no-op after validation),
-//          1 <= max_pages <= INT32_MAX / 4, 1 <= max_blks <= INT32_MAX - 128,
+//          1 <= max_pages <= INT32_MAX / 4, 1 <= max_blks <= INT32_MAX - 511,
 //          1 <= topk_blks <= 512, topk_blks <= max_blks,
 //          max_aic >= 0 (0 defaults to 24; > 24 clamps to 24), max_aiv >= 0.
 //        - flags in {0, RAWOPS_Q4_IDX_CUBE_GROUP_Q}. RAWOPS_Q4_IDX_CUBE_GROUP_Q packs up to 16

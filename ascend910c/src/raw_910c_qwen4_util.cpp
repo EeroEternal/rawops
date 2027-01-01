@@ -1147,25 +1147,43 @@ extern "C" __global__ __aicore__ void raw_910c_q4_topk512_i32(
 
     for (int32_t r = bid; r < num_rows; r += nblocks) {
         int64_t row_off = static_cast<int64_t>(r) * max_blks;
+        const bool row_aligned = ((row_off & 7) == 0);
         for (int32_t c0 = 0; c0 < max_blks; c0 += CHUNK) {
             int32_t cn = max_blks - c0;
             if (cn > CHUNK) cn = CHUNK;
-            if (cn == CHUNK) {
+            if (cn == CHUNK && row_aligned) {
                 AscendC::DataCopy(valIn, scG[row_off + c0], CHUNK);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+                for (int32_t j = 0; j < CHUNK; ++j) {
+                    idxIn.SetValue(j, static_cast<uint32_t>(c0 + j));
+                }
+                AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
             } else {
-                AscendC::Duplicate(valIn, NEG_INF, CHUNK);
-                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+                if (cn < CHUNK) {
+                    AscendC::Duplicate(valIn, NEG_INF, CHUNK);
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+                }
                 AscendC::DataCopyExtParams cpIn{1, static_cast<uint32_t>(cn * 4), 0, 0, 0};
                 AscendC::DataCopyPad(valIn, scG[row_off + c0], cpIn, padF32);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+                for (int32_t j = 0; j < CHUNK; ++j) {
+                    idxIn.SetValue(j, static_cast<uint32_t>(c0 + j));
+                }
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+                if (cn < CHUNK) {
+                    int32_t tail_end = (cn + 7) & ~7;
+                    for (int32_t j = cn; j < tail_end; ++j) {
+                        valIn.SetValue(j, NEG_INF);
+                    }
+                }
+                AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
             }
-            for (int32_t j = 0; j < CHUNK; ++j) {
-                idxIn.SetValue(j, static_cast<uint32_t>(c0 + j));
-            }
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-            AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
 
             q4u_sort512_desc(sortA, sortB, valIn, idxIn);
 
