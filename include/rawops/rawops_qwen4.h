@@ -348,6 +348,38 @@ typedef struct rawops_q4_qsa_gqa_desc_t {
     int32_t     reserved;
 } rawops_q4_qsa_gqa_desc_t;
 
+// 17b. Cube-Accelerated MIX_AIC_1_2 QSA Paged GQA (dense with Q-row grouping + Block-4 sparse + Split-K)
+//      Requires: 1 <= Hq <= 16, num_splits >= 1, flags in {0, RAWOPS_Q4_QSA_CUBE_GROUP_Q},
+//      ws_bytes >= min(max_aic, ceil(num_rows/q_group) * num_splits) * 192 KiB.
+#define RAWOPS_Q4_QSA_CUBE_GROUP_Q  (1u << 0)
+
+typedef struct rawops_q4_qsa_gqa_cube_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* q;
+    const void* gate;
+    const void* k_cache;
+    const void* v_cache;
+    const void* block_table_i32;
+    const void* positions_i32;
+    const void* tok_to_seq_i32;
+    const void* sparse_blks_i32; // optional (NULL = dense)
+    void*       part_o_f32;      // optional (required if num_splits > 1)
+    void*       part_m_f32;
+    void*       part_l_f32;
+    void*       out_bf16;
+    void*       ws;              // L2-resident scratch (>= grid * 192 KiB)
+    uint64_t    ws_bytes;
+    int32_t     num_rows;
+    int32_t     Hq;
+    int32_t     max_pages;
+    int32_t     max_sparse_blks;
+    int32_t     num_splits;
+    float       sm_scale;
+    int32_t     max_aic;
+    int32_t     max_aiv;
+} rawops_q4_qsa_gqa_cube_desc_t;
+
 // 18. MoE Router FP32 softmax + Top-K renorm + Shared Expert Gate/SwiGLU
 typedef struct rawops_q4_router_desc_t {
     uint32_t    struct_size;
@@ -452,6 +484,7 @@ int32_t rawops_q4_gdn_recurrence(const rawops_q4_gdn_rec_desc_t* desc, void* str
 int32_t rawops_q4_gdn_decode_fused(const rawops_q4_gdn_decode_fused_desc_t* desc, void* stream);
 int32_t rawops_q4_qsa_prologue(const rawops_q4_qsa_prologue_desc_t* desc, void* stream);
 int32_t rawops_q4_qsa_paged_gqa(const rawops_q4_qsa_gqa_desc_t* desc, void* stream);
+int32_t rawops_q4_qsa_paged_gqa_cube(const rawops_q4_qsa_gqa_cube_desc_t* desc, void* stream);
 int32_t rawops_q4_router_topk_shared(const rawops_q4_router_desc_t* desc, void* stream);
 int32_t rawops_q4_tp_top2_argmax(const rawops_q4_tp_top2_desc_t* desc, void* stream);
 int32_t rawops_q4_qsa_sparse_idx(const rawops_q4_qsa_sparse_idx_desc_t* desc, void* stream);
