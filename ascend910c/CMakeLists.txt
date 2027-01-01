@@ -16,6 +16,24 @@ set(RUN_MODE "npu" CACHE STRING "Ascend C run mode")
 set(ASCEND_CANN_PACKAGE_PATH "$ENV{ASCEND_HOME_PATH}" CACHE PATH "CANN toolkit root")
 set(ASCEND_PYTHON_EXECUTABLE "python3" CACHE FILEPATH "Python executable")
 
+# Derive SoC kind & physical AIC/AIV core counts from SOC_VERSION (supports 910C & 910B1/B2/B3/B4)
+set(RAWOPS_BUILD_IS_910B 0)
+set(RAWOPS_BUILD_AIC_CORES 24)
+set(RAWOPS_BUILD_AIV_CORES 48)
+if(SOC_VERSION MATCHES "^Ascend910B")
+    set(RAWOPS_BUILD_IS_910B 1)
+    if(SOC_VERSION MATCHES "^Ascend910B[34]")
+        set(RAWOPS_BUILD_AIC_CORES 20)
+        set(RAWOPS_BUILD_AIV_CORES 40)
+    endif()
+endif()
+set(RAWOPS_SOC_DEFS
+    RAWOPS_BUILD_SOC_NAME="${SOC_VERSION}"
+    RAWOPS_BUILD_IS_910B=${RAWOPS_BUILD_IS_910B}
+    RAWOPS_BUILD_AIC_CORES=${RAWOPS_BUILD_AIC_CORES}
+    RAWOPS_BUILD_AIV_CORES=${RAWOPS_BUILD_AIV_CORES}
+)
+
 if(NOT ASCEND_CANN_PACKAGE_PATH)
     if(EXISTS "/usr/local/Ascend/cann")
         set(ASCEND_CANN_PACKAGE_PATH "/usr/local/Ascend/cann")
@@ -59,6 +77,7 @@ target_include_directories(rawops_910c_static
         ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/include
 )
 target_link_libraries(rawops_910c_static PUBLIC rawops_910c_kernels)
+target_compile_definitions(rawops_910c_static PRIVATE ${RAWOPS_SOC_DEFS})
 target_compile_options(rawops_910c_static PRIVATE -O3 -fPIC)
 
 # Standalone C-ABI shared library (for dlopen / ctypes loading; EXCLUDE_FROM_ALL when embedded)
@@ -88,6 +107,7 @@ target_link_libraries(rawops_910c PRIVATE
     runtime
     ${CMAKE_DL_LIBS}
 )
+target_compile_definitions(rawops_910c PRIVATE ${RAWOPS_SOC_DEFS})
 target_compile_options(rawops_910c PRIVATE -O3 -fPIC)
 
 if(RAWOPS_BUILD_QWEN4)
@@ -124,6 +144,7 @@ if(RAWOPS_BUILD_QWEN4)
         runtime
         ${CMAKE_DL_LIBS}
     )
+    target_compile_definitions(rawops_qwen4_910c PRIVATE ${RAWOPS_SOC_DEFS})
     target_compile_options(rawops_qwen4_910c PRIVATE -O3 -fPIC)
 
     add_executable(rawops_910c_test_qsa_cube src/test_qsa_cube_910c.cpp)

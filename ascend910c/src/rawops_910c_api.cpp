@@ -81,6 +81,21 @@
 #include <vector>
 
 namespace {
+#ifndef RAWOPS_BUILD_SOC_NAME
+#define RAWOPS_BUILD_SOC_NAME "Ascend910_9392"
+#endif
+#ifndef RAWOPS_BUILD_IS_910B
+#define RAWOPS_BUILD_IS_910B 0
+#endif
+#ifndef RAWOPS_BUILD_AIC_CORES
+#define RAWOPS_BUILD_AIC_CORES 24
+#endif
+#ifndef RAWOPS_BUILD_AIV_CORES
+#define RAWOPS_BUILD_AIV_CORES 48
+#endif
+constexpr int32_t kDefaultAic = RAWOPS_BUILD_AIC_CORES;
+constexpr int32_t kDefaultAiv = RAWOPS_BUILD_AIV_CORES;
+
 #define RAWOPS_CHECK_LAUNCH(...)                                          \
     do {                                                                  \
         if (static_cast<aclError>(__VA_ARGS__) != ACL_SUCCESS) return -1; \
@@ -89,7 +104,7 @@ namespace {
 inline uint32_t rawops_grid(int32_t M, int32_t N, int32_t BM, int32_t BN, int32_t cap) {
     int64_t tasks = (static_cast<int64_t>(M) + BM - 1) / BM *
                     ((static_cast<int64_t>(N) + BN - 1) / BN);
-    int64_t c = (cap > 0) ? cap : 24;
+    int64_t c = (cap > 0) ? cap : kDefaultAic;
     return static_cast<uint32_t>(tasks < c ? tasks : c);
 }
 
@@ -233,7 +248,7 @@ inline HcDownPlan select_hc_down_plan(
     if ((flags & ~RAWOPS_910C_HC_DOWN_FLAG_VALID_MASK) != 0u) return p;
     if (M <= 0 || M > 48 || N <= 0 || N > 384 || K < 64 || K > 65535) return p;
     if ((N & 31) != 0 || (K & 31) != 0) return p;
-    int32_t cap = (max_aic > 0) ? max_aic : 24;
+    int32_t cap = (max_aic > 0) ? max_aic : kDefaultAic;
     if (cap <= 0) return p;
 
     const bool dynamic_split = (flags & RAWOPS_910C_HC_DOWN_FLAG_DYNAMIC_SPLIT) != 0;
@@ -321,7 +336,7 @@ int32_t rawops_910c_bf16_gemm_ex(
         if (!trans_b && N > 65535) return -1;
     }
 
-    int32_t cap = (max_aic > 0) ? max_aic : 24;
+    int32_t cap = (max_aic > 0) ? max_aic : kDefaultAic;
     void* a_mut = const_cast<void*>(a);
     void* b_mut = const_cast<void*>(b);
     auto st = reinterpret_cast<aclrtStream>(stream);
@@ -546,7 +561,7 @@ int32_t rawops_910c_hc_down_act_bf16_ex(
         ws_ptr = scratch_lease.ptr;
     }
 
-    int32_t cap = (max_aic > 0) ? max_aic : 24;
+    int32_t cap = (max_aic > 0) ? max_aic : kDefaultAic;
     void* a_mut = const_cast<void*>(a);
     void* b_mut = const_cast<void*>(b_nz);
     const bool is_b_nt = (flags & RAWOPS_910C_HC_DOWN_FLAG_B_NT) != 0;
@@ -745,7 +760,7 @@ int32_t rawops_910c_moe_w8a8(
     if (max_slots < 256) return -1;
     if (max_aic < 0) return -1;
 
-    int32_t cap = (max_aic > 0) ? std::min(max_aic, 24) : 24;
+    int32_t cap = (max_aic > 0) ? std::min(max_aic, kDefaultAic) : kDefaultAic;
     // Stage 1 (raw_910c_aiv_moe_route_quant_zz) processes at most MAX_MY_SLOTS=8 slots per AIV.
     // Worst-case active slots across E_loc local experts for n_hits = T * top_k:
     //   num_slots <= min(256, min(n_hits, E_loc + (n_hits - 1) / 16))
@@ -822,9 +837,9 @@ int32_t rawops_910c_moe_w8a8(
 int32_t rawops_get_info(rawops_info_t* out) {
     if (!out || out->struct_size < sizeof(rawops_info_t)) return -1;
     out->abi_version  = RAWOPS_ABI_VERSION;
-    out->soc          = RAWOPS_SOC_ASCEND_910C;
-    out->aic_cores    = 24;
-    out->aiv_cores    = 48;
+    out->soc          = (RAWOPS_BUILD_IS_910B != 0) ? RAWOPS_SOC_ASCEND_910B : RAWOPS_SOC_ASCEND_910C;
+    out->aic_cores    = static_cast<uint32_t>(kDefaultAic);
+    out->aiv_cores    = static_cast<uint32_t>(kDefaultAiv);
     out->ub_bytes     = 196608;
     out->l1_bytes     = 524288;
     out->l0c_bytes    = 131072;
@@ -832,7 +847,7 @@ int32_t rawops_get_info(rawops_info_t* out) {
                         RAWOPS_CAP_GEMM_NZ | RAWOPS_CAP_HC_DOWN |
                         RAWOPS_CAP_MOE_W8A8 | RAWOPS_CAP_P2P_AR_HC_RMSNORM;
     out->reserved     = 0;
-    std::strncpy(out->soc_name, "Ascend910_9392", sizeof(out->soc_name) - 1);
+    std::strncpy(out->soc_name, RAWOPS_BUILD_SOC_NAME, sizeof(out->soc_name) - 1);
     out->soc_name[sizeof(out->soc_name) - 1] = '\0';
     return 0;
 }
@@ -842,7 +857,7 @@ int32_t rawops_probe(const rawops_probe_desc_t* d, void* stream) {
     auto st = reinterpret_cast<aclrtStream>(stream);
     void* src = const_cast<void*>(d->src);
     void* dst = d->dst;
-    uint32_t blk = (d->block_dim > 0) ? static_cast<uint32_t>(d->block_dim) : 24u;
+    uint32_t blk = (d->block_dim > 0) ? static_cast<uint32_t>(d->block_dim) : static_cast<uint32_t>(kDefaultAic);
 
     switch (d->mode) {
         case RAWOPS_PROBE_AIV_NOOP:
@@ -949,7 +964,7 @@ int32_t rawops_p2p_ar_hc_rmsnorm(const rawops_p2p_ar_hc_rmsnorm_desc_t* d, void*
             in_m, p_m, ep_m, d->T, d->H, d->rank, d->world_size));
         if (err != ACL_SUCCESS) return -1;
     }
-    int64_t aiv_cap = (d->max_aiv > 0) ? d->max_aiv : 48;
+    int64_t aiv_cap = (d->max_aiv > 0) ? d->max_aiv : kDefaultAiv;
     int64_t tasks = static_cast<int64_t>(d->T) * 4LL;
     uint32_t p2_grid = static_cast<uint32_t>(tasks < aiv_cap ? tasks : aiv_cap);
     err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_p2p_ar_reduce_hc_rmsnorm)(
