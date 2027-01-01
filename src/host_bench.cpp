@@ -393,6 +393,7 @@ int main(int argc, char** argv) {
             case KernelId::L3_MMA_32x64:        return fn_l3_32x64;
             case KernelId::L3_MMA_64x64:        return fn_l3_64;
             case KernelId::L3_MMA_128x128:      return fn_l3_128;
+            case KernelId::L3_TMA_128x128:      return fn_l3_128;
         }
         return fn_l3_64;
     };
