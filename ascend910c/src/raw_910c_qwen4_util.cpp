@@ -321,6 +321,7 @@ extern "C" __global__ __aicore__ void raw_910c_q4_embed_hc_expand(
 
 // ============================================================================
 // 4. Gather Rows BF16: dst[i, :] = src[indices_i64[i], :]
+//    Supports both 16-elem aligned D (DataCopy) and small/unaligned D (DataCopyPad, e.g. D=4 inj).
 // ============================================================================
 extern "C" __global__ __aicore__ void raw_910c_q4_gather_rows_bf16(
     GM_ADDR src_gm,
@@ -332,14 +333,15 @@ extern "C" __global__ __aicore__ void raw_910c_q4_gather_rows_bf16(
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = static_cast<int32_t>(AscendC::GetBlockIdx());
     int32_t nblocks = static_cast<int32_t>(AscendC::GetBlockNum());
-    if (bid >= num_out || num_out <= 0 || D <= 0 || (D & 15) != 0) return;
+    if (bid >= num_out || num_out <= 0 || D <= 0 || D > 14336) return;
 
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
     pipe.InitBuffer(ub, 32 * 1024);
     uint32_t off = 0;
     auto idxUb = q4u_ub_alloc<int64_t>(ub, 4, off);
-    auto vecUb = q4u_ub_alloc<bfloat16_t>(ub, D, off);
+    int32_t d_pad = (D + 15) & ~15;
+    auto vecUb = q4u_ub_alloc<bfloat16_t>(ub, d_pad, off);
 
     AscendC::GlobalTensor<int64_t> idxG;
     AscendC::GlobalTensor<bfloat16_t> srcG, dstG;
@@ -349,6 +351,9 @@ extern "C" __global__ __aicore__ void raw_910c_q4_gather_rows_bf16(
 
     AscendC::DataCopyExtParams cpIdx{1, 8u, 0, 0, 0};
     AscendC::DataCopyPadExtParams<int64_t> padI64{false, 0, 0, 0};
+    AscendC::DataCopyExtParams cpRow{1, static_cast<uint32_t>(D * 2), 0, 0, 0};
+    AscendC::DataCopyPadExtParams<bfloat16_t> padBf16{false, 0, 0, 0};
+    const bool aligned = ((D & 15) == 0);
 
     for (int32_t i = bid; i < num_out; i += nblocks) {
         AscendC::DataCopyPad(idxUb, idxG[i], cpIdx, padI64);
@@ -356,13 +361,124 @@ extern "C" __global__ __aicore__ void raw_910c_q4_gather_rows_bf16(
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
         int64_t row = idxUb.GetValue(0);
         if (row < 0) row = 0;
-        AscendC::DataCopy(vecUb, srcG[row * D], D);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
-        AscendC::DataCopy(dstG[static_cast<int64_t>(i) * D], vecUb, D);
+        if (aligned) {
+            AscendC::DataCopy(vecUb, srcG[row * D], D);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+            AscendC::DataCopy(dstG[static_cast<int64_t>(i) * D], vecUb, D);
+        } else {
+            AscendC::DataCopyPad(vecUb, srcG[row * D], cpRow, padBf16);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+            AscendC::DataCopyPad(dstG[static_cast<int64_t>(i) * D], vecUb, cpRow);
+        }
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
     }
+}
+
+// ============================================================================
+// 4b. Gather Rows I32: dst[i] = src[indices_i64[i]] (single/multi-core AIV)
+// ============================================================================
+extern "C" __global__ __aicore__ void raw_910c_q4_gather_rows_i32(
+    GM_ADDR src_i32_gm,
+    GM_ADDR indices_i64_gm,
+    GM_ADDR dst_i32_gm,
+    int32_t num_out)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    int32_t bid = static_cast<int32_t>(AscendC::GetBlockIdx());
+    if (bid != 0 || num_out <= 0 || num_out > 4096) return;
+
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
+    pipe.InitBuffer(ub, 64 * 1024);
+    uint32_t off = 0;
+    auto idxUb = q4u_ub_alloc<int64_t>(ub, 4096, off);
+    auto outUb = q4u_ub_alloc<int32_t>(ub, 4096, off);
+    auto tmpUb = q4u_ub_alloc<int32_t>(ub, 8, off);
+
+    AscendC::GlobalTensor<int32_t> srcG, dstG;
+    AscendC::GlobalTensor<int64_t> idxG;
+    srcG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(src_i32_gm));
+    idxG.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(indices_i64_gm));
+    dstG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(dst_i32_gm));
+
+    AscendC::DataCopyPadExtParams<int64_t> pad64{false, 0, 0, 0};
+    AscendC::DataCopyPadExtParams<int32_t> pad32{false, 0, 0, 0};
+    AscendC::DataCopyExtParams cpIdx{1, static_cast<uint32_t>(num_out * 8), 0, 0, 0};
+    AscendC::DataCopyExtParams cpOne{1, 4u, 0, 0, 0};
+    AscendC::DataCopyExtParams cpOut{1, static_cast<uint32_t>(num_out * 4), 0, 0, 0};
+
+    AscendC::DataCopyPad(idxUb, idxG[0], cpIdx, pad64);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+
+    for (int32_t i = 0; i < num_out; ++i) {
+        int64_t row = idxUb.GetValue(i);
+        if (row < 0) row = 0;
+        AscendC::DataCopyPad(tmpUb, srcG[row], cpOne, pad32);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
+        outUb.SetValue(i, tmpUb.GetValue(0));
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID1);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID1);
+    }
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+    AscendC::DataCopyPad(dstG[0], outUb, cpOut);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+}
+
+// ============================================================================
+// 4c. Extract Top-1 Token IDs from Top-2 [num_seqs, 2] I32 -> dst_i32 [num_seqs]
+//     and optional dst_i64 [num_seqs] (for MTP autoregressive draft steps inside ACLGraph)
+// ============================================================================
+extern "C" __global__ __aicore__ void raw_910c_q4_extract_top1_i32_i64(
+    GM_ADDR top2_i32_gm,
+    GM_ADDR dst_i32_gm,
+    GM_ADDR dst_i64_gm,
+    int32_t num_seqs)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    int32_t bid = static_cast<int32_t>(AscendC::GetBlockIdx());
+    if (bid != 0 || num_seqs <= 0 || num_seqs > 1024) return;
+
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
+    pipe.InitBuffer(ub, 32 * 1024);
+    uint32_t off = 0;
+    auto inUb  = q4u_ub_alloc<int32_t>(ub, 2048, off);
+    auto o32Ub = q4u_ub_alloc<int32_t>(ub, 1024, off);
+    auto o64Ub = q4u_ub_alloc<int64_t>(ub, 1024, off);
+
+    AscendC::GlobalTensor<int32_t> inG, o32G;
+    AscendC::GlobalTensor<int64_t> o64G;
+    inG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(top2_i32_gm));
+    if (dst_i32_gm != nullptr) o32G.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(dst_i32_gm));
+    if (dst_i64_gm != nullptr) o64G.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(dst_i64_gm));
+
+    AscendC::DataCopyPadExtParams<int32_t> pad32{false, 0, 0, 0};
+    AscendC::DataCopyExtParams cpIn{1, static_cast<uint32_t>(num_seqs * 2 * 4), 0, 0, 0};
+    AscendC::DataCopyExtParams cp32{1, static_cast<uint32_t>(num_seqs * 4), 0, 0, 0};
+    AscendC::DataCopyExtParams cp64{1, static_cast<uint32_t>(num_seqs * 8), 0, 0, 0};
+
+    AscendC::DataCopyPad(inUb, inG[0], cpIn, pad32);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+
+    for (int32_t i = 0; i < num_seqs; ++i) {
+        int32_t tok = inUb.GetValue(i * 2);
+        o32Ub.SetValue(i, tok);
+        o64Ub.SetValue(i, static_cast<int64_t>(tok));
+    }
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+    if (dst_i32_gm != nullptr) AscendC::DataCopyPad(o32G[0], o32Ub, cp32);
+    if (dst_i64_gm != nullptr) AscendC::DataCopyPad(o64G[0], o64Ub, cp64);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
 }
 
 // ============================================================================

@@ -4,11 +4,14 @@
 #include "rawops/rawops_qwen4.h"
 #include "acl/acl.h"
 #include <climits>
+#include <cstddef>
 
 #include "aclrtlaunch_raw_910c_q4_bf16_nd_to_nz.h"
 #include "aclrtlaunch_raw_910c_q4_quant_pack_w8a8_nz.h"
 #include "aclrtlaunch_raw_910c_q4_embed_hc_expand.h"
 #include "aclrtlaunch_raw_910c_q4_gather_rows_bf16.h"
+#include "aclrtlaunch_raw_910c_q4_gather_rows_i32.h"
+#include "aclrtlaunch_raw_910c_q4_extract_top1_i32_i64.h"
 #include "aclrtlaunch_raw_910c_q4_device_tokens.h"
 #include "aclrtlaunch_raw_910c_q4_p2p_ar_reduce_bf16.h"
 #include "aclrtlaunch_raw_910c_q4_bf16_top2_pack.h"
@@ -23,6 +26,7 @@
 
 #include "aclrtlaunch_qwen4_grouped_gemma_rmsnorm.h"
 #include "aclrtlaunch_qwen4_grouped_gemma_rmsnorm_prefill.h"
+#include "aclrtlaunch_qwen4_ungrouped_gemma_rmsnorm.h"
 #include "aclrtlaunch_qwen4_hc_down_act.h"
 #include "aclrtlaunch_qwen4_hc_down_act_prefill.h"
 #include "aclrtlaunch_qwen4_hc_up_mix_mean.h"
@@ -56,6 +60,10 @@
 #include "aclrtlaunch_raw_910c_mix_gdn_prefill.h"
 #include "aclrtlaunch_qwen4_router_softmax_topk8_shared.h"
 #include "aclrtlaunch_qwen4_router_softmax_topk8_shared_prefill.h"
+#include "aclrtlaunch_qwen4_batch_rollback_states.h"
+#include "aclrtlaunch_qwen4_mtp_fuse_streams.h"
+#include "aclrtlaunch_qwen4_mtp_idx_k_tail_copy.h"
+#include "aclrtlaunch_qwen4_stage_verify_rollback_mtp.h"
 
 namespace {
 
@@ -108,12 +116,36 @@ int32_t rawops_q4_embed_hc_expand(const rawops_q4_embed_desc_t* d, void* stream)
 }
 
 int32_t rawops_q4_gather_rows_bf16(const rawops_q4_gather_rows_desc_t* d, void* stream) {
-    if (!d || d->struct_size < sizeof(*d) || !d->src_bf16 || !d->indices_i64 || !d->dst_bf16) return -1;
-    if (d->num_out <= 0 || d->D <= 0) return -1;
+    if (!d || d->struct_size < sizeof(*d) || d->flags != 0u) return -1;
+    if (d->num_out < 0 || d->num_out > (INT32_MAX - 48) || d->D <= 0 || d->D > 14336 || d->max_aiv < 0) return -1;
+    if (d->num_out == 0) return 0;
+    if (!d->src_bf16 || !d->indices_i64 || !d->dst_bf16) return -1;
     uint32_t bd = q4_clamp_aiv(d->num_out, d->max_aiv);
     RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_q4_gather_rows_bf16)(
         bd, reinterpret_cast<aclrtStream>(stream),
         mut(d->src_bf16), mut(d->indices_i64), d->dst_bf16, d->num_out, d->D));
+    return 0;
+}
+
+int32_t rawops_q4_gather_rows_i32(const rawops_q4_gather_rows_i32_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d) || d->flags != 0u) return -1;
+    if (d->num_out < 0 || d->num_out > 4096) return -1;
+    if (d->num_out == 0) return 0;
+    if (!d->src_i32 || !d->indices_i64 || !d->dst_i32) return -1;
+    RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_q4_gather_rows_i32)(
+        1u, reinterpret_cast<aclrtStream>(stream),
+        mut(d->src_i32), mut(d->indices_i64), d->dst_i32, d->num_out));
+    return 0;
+}
+
+int32_t rawops_q4_extract_top1_i32_i64(const rawops_q4_extract_top1_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d) || d->flags != 0u) return -1;
+    if (d->num_seqs < 0 || d->num_seqs > 1024) return -1;
+    if (d->num_seqs == 0) return 0;
+    if (!d->top2_i32 || (!d->dst_i32 && !d->dst_i64)) return -1;
+    RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_q4_extract_top1_i32_i64)(
+        1u, reinterpret_cast<aclrtStream>(stream),
+        mut(d->top2_i32), d->dst_i32, d->dst_i64, d->num_seqs));
     return 0;
 }
 
@@ -139,6 +171,19 @@ int32_t rawops_q4_grouped_rmsnorm(const rawops_q4_grouped_rmsnorm_desc_t* d, voi
         RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_grouped_gemma_rmsnorm)(
             bd, st, mut(d->x), mut(d->w), d->out, d->num_rows, d->H, d->eps));
     }
+    return 0;
+}
+
+int32_t rawops_q4_ungrouped_rmsnorm(const rawops_q4_ungrouped_rmsnorm_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d) || d->flags != 0u) return -1;
+    if (d->num_rows < 0 || d->num_rows > (INT32_MAX - 48) || d->D < 64 || d->D > 10240 ||
+        (d->D & 63) != 0 || d->max_aiv < 0) return -1;
+    if (d->num_rows == 0) return 0;
+    if (!d->x || !d->w || !d->out) return -1;
+    uint32_t bd = q4_clamp_aiv(d->num_rows, d->max_aiv);
+    RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_ungrouped_gemma_rmsnorm)(
+        bd, reinterpret_cast<aclrtStream>(stream),
+        mut(d->x), mut(d->w), d->out, d->num_rows, d->D, d->eps));
     return 0;
 }
 
@@ -220,13 +265,19 @@ int32_t rawops_q4_p2p_ar_bf16(const rawops_q4_p2p_ar_bf16_desc_t* d, void* strea
 }
 
 int32_t rawops_q4_ple_ngram_lookup(const rawops_q4_ple_ngram_desc_t* d, void* stream) {
-    if (!d || d->struct_size < sizeof(*d)) return -1;
+    if (!d || d->struct_size < offsetof(rawops_q4_ple_ngram_desc_t, save_tok_hist_i64)) return -1;
+    const bool req_save = (d->flags & RAWOPS_Q4_SAVE_STATES) != 0u;
+    void* save_hist = nullptr;
+    if (req_save) {
+        if (d->struct_size < sizeof(*d) || !d->save_tok_hist_i64) return -1;
+        save_hist = d->save_tok_hist_i64;
+    }
     if (d->num_seqs <= 0 || d->num_rows <= 0 || d->H <= 0) return 0;
     auto st = reinterpret_cast<aclrtStream>(stream);
     uint32_t bd_tiles = q4_clamp_aiv((d->num_rows + 31) / 32, d->max_aiv);
     uint32_t bd_seqs  = q4_clamp_aiv(d->num_seqs, d->max_aiv);
     uint32_t bd_rows  = q4_clamp_aiv(d->num_rows, d->max_aiv);
-    if (!d->is_decode && d->num_rows >= 32 && d->num_seqs <= 512) {
+    if (!req_save && !d->is_decode && d->num_rows >= 32 && d->num_seqs <= 512) {
         RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_ple_hist_advance_prefill_fwd)(
             bd_tiles, st, mut(d->tokens_i64), mut(d->positions_i32), mut(d->qsl_i32),
             mut(d->req_slots_i32), d->tok_hist_i64, d->tok_triples_i64,
@@ -237,8 +288,8 @@ int32_t rawops_q4_ple_ngram_lookup(const rawops_q4_ple_ngram_desc_t* d, void* st
     } else {
         RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_ple_hist_advance)(
             bd_seqs, st, mut(d->tokens_i64), mut(d->positions_i32), mut(d->qsl_i32),
-            mut(d->req_slots_i32), d->tok_hist_i64, nullptr, d->tok_triples_i64,
-            d->num_seqs, d->eos_id, d->is_decode, 0));
+            mut(d->req_slots_i32), d->tok_hist_i64, save_hist, d->tok_triples_i64,
+            d->num_seqs, d->eos_id, d->is_decode, req_save ? 1 : 0));
     }
     RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_ple_ngram_gather)(
         bd_rows, st, d->tok_triples_i64, mut(d->layer_mult_i64), mut(d->vocab_sizes_i64),
@@ -263,11 +314,17 @@ int32_t rawops_q4_ple_gate_norm(const rawops_q4_ple_gate_norm_desc_t* d, void* s
 }
 
 int32_t rawops_q4_ple_dilated_conv1d_add(const rawops_q4_ple_conv_desc_t* d, void* stream) {
-    if (!d || d->struct_size < sizeof(*d)) return -1;
+    if (!d || d->struct_size < offsetof(rawops_q4_ple_conv_desc_t, save_conv_state)) return -1;
+    const bool req_save = (d->flags & RAWOPS_Q4_SAVE_STATES) != 0u;
+    void* save_conv = nullptr;
+    if (req_save) {
+        if (d->struct_size < sizeof(*d) || !d->save_conv_state) return -1;
+        save_conv = d->save_conv_state;
+    }
     if (d->num_seqs <= 0 || d->hc_hidden <= 0) return 0;
     auto st = reinterpret_cast<aclrtStream>(stream);
     int64_t n_chunks = d->hc_hidden / 1024;
-    if (!d->is_decode && d->num_rows >= 16) {
+    if (!req_save && !d->is_decode && d->num_rows >= 16) {
         uint32_t bd_tiles = q4_clamp_aiv(static_cast<int64_t>((d->num_rows + 3) / 4) * n_chunks, d->max_aiv);
         uint32_t bd_state = q4_clamp_aiv(static_cast<int64_t>(d->num_seqs) * n_chunks, d->max_aiv);
         RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_ple_dilated_conv1d_add_prefill_fwd)(
@@ -281,19 +338,25 @@ int32_t rawops_q4_ple_dilated_conv1d_add(const rawops_q4_ple_conv_desc_t* d, voi
     } else {
         uint32_t bd = q4_clamp_aiv(static_cast<int64_t>(d->num_seqs) * n_chunks, d->max_aiv);
         RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_ple_dilated_conv1d_add)(
-            bd, st, mut(d->gv), mut(d->gvn), mut(d->conv_w), d->conv_state, nullptr, d->hyper,
+            bd, st, mut(d->gv), mut(d->gvn), mut(d->conv_w), d->conv_state, save_conv, d->hyper,
             mut(d->qsl_i32), mut(d->req_slots_i32), mut(d->positions_i32),
-            d->num_seqs, d->hc_hidden, d->is_decode, 0));
+            d->num_seqs, d->hc_hidden, d->is_decode, req_save ? 1 : 0));
     }
     return 0;
 }
 
 int32_t rawops_q4_gdn_conv1d(const rawops_q4_gdn_conv_desc_t* d, void* stream) {
-    if (!d || d->struct_size < sizeof(*d)) return -1;
+    if (!d || d->struct_size < offsetof(rawops_q4_gdn_conv_desc_t, save_conv_states)) return -1;
+    const bool req_save = (d->flags & RAWOPS_Q4_SAVE_STATES) != 0u;
+    void* save_conv = nullptr;
+    if (req_save) {
+        if (d->struct_size < sizeof(*d) || !d->save_conv_states) return -1;
+        save_conv = d->save_conv_states;
+    }
     if (d->num_seqs <= 0 || d->conv_dim <= 0) return 0;
     auto st = reinterpret_cast<aclrtStream>(stream);
     int32_t ring4 = (d->flags & RAWOPS_Q4_GDN_RING4) ? 1 : 0;
-    if (!d->is_decode && d->num_rows >= 16) {
+    if (!req_save && !d->is_decode && d->num_rows >= 16) {
         int32_t chunk = ((d->conv_dim % 1280) == 0)
             ? 1280
             : (((d->conv_dim % 640) == 0) ? 640 : (((d->conv_dim % 512) == 0) ? 512 : 256));
@@ -312,9 +375,9 @@ int32_t rawops_q4_gdn_conv1d(const rawops_q4_gdn_conv_desc_t* d, void* stream) {
         int32_t n_chunks = d->conv_dim / 256;
         uint32_t bd = q4_clamp_aiv(static_cast<int64_t>(d->num_seqs) * n_chunks, d->max_aiv);
         RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_conv1d)(
-            bd, st, mut(d->qkvzba), mut(d->conv_w), d->conv_states, nullptr, d->out_bf16,
+            bd, st, mut(d->qkvzba), mut(d->conv_w), d->conv_states, save_conv, d->out_bf16,
             mut(d->qsl_i32), mut(d->req_slots_i32), mut(d->positions_i32),
-            d->num_seqs, d->conv_dim, d->proj_dim, d->is_decode, 0, ring4));
+            d->num_seqs, d->conv_dim, d->proj_dim, d->is_decode, req_save ? 1 : 0, ring4));
     }
     return 0;
 }
@@ -338,11 +401,19 @@ int32_t rawops_q4_gdn_decode_fused(const rawops_q4_gdn_decode_fused_desc_t* d, v
 }
 
 int32_t rawops_q4_gdn_recurrence(const rawops_q4_gdn_rec_desc_t* d, void* stream) {
-    if (!d || d->struct_size < sizeof(*d)) return -1;
+    if (!d || d->struct_size < offsetof(rawops_q4_gdn_rec_desc_t, save_ssm_states)) return -1;
+    const bool req_save = (d->flags & RAWOPS_Q4_SAVE_STATES) != 0u;
+    void* save_ssm = nullptr;
+    void* save_deltas = nullptr;
+    if (req_save) {
+        if (d->struct_size < sizeof(*d) || !d->save_ssm_states) return -1;
+        save_ssm = d->save_ssm_states;
+        save_deltas = d->save_ssm_deltas;
+    }
     if (d->num_seqs <= 0 || d->n_v <= 0) return 0;
     auto st = reinterpret_cast<aclrtStream>(stream);
     int32_t vs = d->v_splits;
-    if ((vs == 2 || vs == 4 || vs == 8) && d->y_raw != nullptr && d->num_rows > 0) {
+    if (!req_save && (vs == 2 || vs == 4 || vs == 8) && d->y_raw != nullptr && d->num_rows > 0) {
         uint32_t bd_rec = q4_clamp_aiv(static_cast<int64_t>(d->num_seqs) * d->n_v * vs, d->max_aiv);
         RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_q4_gdn_recurrence_splitv)(
             bd_rec, st,
@@ -362,11 +433,11 @@ int32_t rawops_q4_gdn_recurrence(const rawops_q4_gdn_rec_desc_t* d, void* stream
     uint32_t bd = q4_clamp_aiv(static_cast<int64_t>(d->num_seqs) * d->n_v, d->max_aiv);
     RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_delta_recurrence_gated_norm)(
         bd, st,
-        mut(d->qkv_conv), mut(d->qkvzba), d->ssm_states, nullptr, nullptr,
+        mut(d->qkv_conv), mut(d->qkvzba), d->ssm_states, save_ssm, save_deltas,
         mut(d->a_log), mut(d->dt_bias), mut(d->norm_w), d->out_bf16,
         mut(d->qsl_i32), mut(d->req_slots_i32), mut(d->positions_i32),
         d->num_seqs, d->n_k, d->n_v, d->conv_dim, d->proj_dim,
-        d->eps, d->gate_is_sigmoid, d->is_decode, 0));
+        d->eps, d->gate_is_sigmoid, d->is_decode, req_save ? 1 : 0));
     return 0;
 }
 
@@ -415,10 +486,16 @@ int32_t rawops_q4_gdn_prefill_cube(const rawops_q4_gdn_prefill_cube_desc_t* d, v
 }
 
 int32_t rawops_q4_qsa_prologue(const rawops_q4_qsa_prologue_desc_t* d, void* stream) {
-    if (!d || d->struct_size < sizeof(*d)) return -1;
+    if (!d || d->struct_size < offsetof(rawops_q4_qsa_prologue_desc_t, save_idx_k_tails)) return -1;
+    const bool req_save = (d->flags & RAWOPS_Q4_SAVE_STATES) != 0u;
+    void* save_tails = nullptr;
+    if (req_save) {
+        if (d->struct_size < sizeof(*d) || !d->save_idx_k_tails) return -1;
+        save_tails = d->save_idx_k_tails;
+    }
     if (d->num_rows <= 0 || d->num_seqs <= 0) return 0;
     auto st = reinterpret_cast<aclrtStream>(stream);
-    if (d->is_decode && d->num_rows == d->num_seqs &&
+    if (!req_save && d->is_decode && d->num_rows == d->num_seqs &&
         d->n_q >= 1 && d->n_q <= 4 && d->n_kv >= 1 && d->n_kv <= 2 &&
         d->qkv_idx_dim > 0 && d->qkv_idx_dim <= 3072 && (d->qkv_idx_dim & 15) == 0) {
         uint32_t bd = q4_clamp_aiv(d->num_rows, d->max_aiv);
@@ -452,7 +529,7 @@ int32_t rawops_q4_qsa_prologue(const rawops_q4_qsa_prologue_desc_t* d, void* str
             d->q_out, d->gate_out, d->idx_q_out, d->k_cache, d->v_cache,
             d->num_rows, d->n_q, d->n_kv, d->kv_head_stride, d->qkv_idx_dim, d->eps));
     }
-    if (!d->is_decode && d->num_rows >= 32 && d->num_seqs <= 512) {
+    if (!req_save && !d->is_decode && d->num_rows >= 32 && d->num_seqs <= 512) {
         uint32_t bd_tiles = q4_clamp_aiv((d->num_rows + 15) / 16, d->max_aiv);
         uint32_t bd_seqs  = q4_clamp_aiv(d->num_seqs, d->max_aiv);
         RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_qsa_idx_k_compress_prefill_fwd)(
@@ -469,8 +546,8 @@ int32_t rawops_q4_qsa_prologue(const rawops_q4_qsa_prologue_desc_t* d, void* str
         RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_qsa_idx_k_compress)(
             bd_seqs, st, mut(d->qkv_idx), mut(d->idx_k_norm_w), mut(d->cos_sin_f32),
             mut(d->positions_i32), mut(d->slot_mapping_i64), mut(d->qsl_i32), mut(d->req_slots_i32),
-            d->idx_k_tails, nullptr, d->idx_k_comp_cache,
-            d->num_seqs, d->qkv_idx_dim, idx_k_col_off, d->eps, d->is_decode, 0));
+            d->idx_k_tails, save_tails, d->idx_k_comp_cache,
+            d->num_seqs, d->qkv_idx_dim, idx_k_col_off, d->eps, d->is_decode, req_save ? 1 : 0));
     }
     return 0;
 }
@@ -714,6 +791,102 @@ int32_t rawops_q4_tp_sample_prep(const rawops_q4_tp_sample_prep_desc_t* d, void*
         d->local_pack_buf, mut(d->peer_ptrs), d->epoch_buf, d->gathered_out_buf,
         d->T, RAWOPS_Q4_SAMPLE_PACK_WORDS, d->rank, d->world_size));
     return (err == ACL_SUCCESS) ? 0 : -1;
+}
+
+int32_t rawops_q4_mtp_fuse_streams(const rawops_q4_mtp_fuse_streams_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d) || d->flags != 0u) return -1;
+    if (d->num_rows < 0 || d->num_rows > (INT32_MAX - 48) / 4 ||
+        d->H <= 0 || d->H > 4096 || (d->H & 15) != 0 || d->max_aiv < 0) return -1;
+    if (d->num_rows == 0) return 0;
+    if (!d->fc_emb || !d->fc_hid || !d->out) return -1;
+    uint32_t bd = q4_clamp_aiv(static_cast<int64_t>(d->num_rows) * 4, d->max_aiv);
+    RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_mtp_fuse_streams)(
+        bd, reinterpret_cast<aclrtStream>(stream),
+        mut(d->fc_emb), mut(d->fc_hid), d->out, d->num_rows, d->H));
+    return 0;
+}
+
+int32_t rawops_q4_mtp_idx_k_tail_copy(const rawops_q4_mtp_idx_k_tail_copy_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d) || d->flags != 0u) return -1;
+    if (d->num_seqs < 0 || d->num_seqs > (INT32_MAX - 48) ||
+        (d->restore_mode != 0 && d->restore_mode != 1) || d->max_aiv < 0) return -1;
+    if (d->num_seqs == 0) return 0;
+    if (!d->tails_bf16 || !d->saved_bf16 || !d->req_slots_i32) return -1;
+    uint32_t bd = q4_clamp_aiv(d->num_seqs, d->max_aiv);
+    RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_mtp_idx_k_tail_copy)(
+        bd, reinterpret_cast<aclrtStream>(stream),
+        d->tails_bf16, d->saved_bf16, mut(d->req_slots_i32), d->num_seqs, d->restore_mode));
+    return 0;
+}
+
+int32_t rawops_q4_batch_rollback_states(const rawops_q4_batch_rollback_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d) || d->flags != 0u) return -1;
+    if (d->num_rb < 0 || d->num_rb > (INT32_MAX - 48) ||
+        d->n_gdn_layers < 0 || d->n_gdn_layers > 1024 ||
+        d->n_qsa_layers < 0 || d->n_qsa_layers > 1024 ||
+        d->max_aiv < 0) return -1;
+    if (d->max_slots_state <= 0 || d->max_slots_save <= 0 || d->max_slots_save_ssm <= 0) return -1;
+    if (d->n_v <= 0 || d->n_v > 64 ||
+        d->conv_dim <= 0 || d->conv_dim > 1048576 || (d->conv_dim & 15) != 0 ||
+        d->hc_hidden <= 0 || d->hc_hidden > 1048576 || (d->hc_hidden & 15) != 0) return -1;
+    const int64_t gdn_ssm_tasks = d->save_ssm_deltas
+        ? (static_cast<int64_t>(d->num_rb) * static_cast<int64_t>(d->n_gdn_layers) * static_cast<int64_t>(d->n_v))
+        : 0;
+    const int64_t gdn_conv_tasks = static_cast<int64_t>(d->num_rb) * static_cast<int64_t>(d->n_gdn_layers);
+    const int64_t total_tasks = gdn_ssm_tasks + gdn_conv_tasks + static_cast<int64_t>(d->num_rb);
+    if (total_tasks > static_cast<int64_t>(INT32_MAX - 48)) return -1;
+    if (d->num_rb == 0) return 0;
+    if (!d->ssm_states || !d->save_ssm_states || !d->conv_states || !d->save_conv_states ||
+        !d->idx_k_tails || !d->save_idx_k_tails || !d->ple_conv_state || !d->save_ple_conv ||
+        !d->ple_tok_hist || !d->save_ple_hist || !d->dst_slots_i32 || !d->src_slots_i32) {
+        return -1;
+    }
+    uint32_t bd = q4_clamp_aiv(total_tasks, d->max_aiv);
+    RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_batch_rollback_states)(
+        bd, reinterpret_cast<aclrtStream>(stream),
+        d->ssm_states, mut(d->save_ssm_states), mut(d->save_ssm_deltas),
+        d->conv_states, mut(d->save_conv_states),
+        d->idx_k_tails, mut(d->save_idx_k_tails),
+        d->ple_conv_state, mut(d->save_ple_conv),
+        d->ple_tok_hist, mut(d->save_ple_hist),
+        mut(d->dst_slots_i32), mut(d->src_slots_i32),
+        d->num_rb, d->n_gdn_layers, d->n_qsa_layers,
+        d->max_slots_state, d->max_slots_save, d->max_slots_save_ssm,
+        d->n_v, d->conv_dim, d->hc_hidden));
+    return 0;
+}
+
+int32_t rawops_q4_stage_verify_rollback_mtp(const rawops_q4_stage_verify_mtp_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d) || d->flags != 0u) return -1;
+    if (!d->out_tokens_i32 || !d->token_ids_i64 || !d->positions_i32 || !d->req_slots_i32 ||
+        !d->qsl_i32 || !d->runner_bt_i32 || !d->rb_dst_i32 || !d->rb_src_i32 ||
+        !d->mtp_tokens_i64 || !d->mtp_positions_i32 || !d->mtp_req_slots_i32 ||
+        !d->mtp_slot_mapping_i64 || !d->mtp_row_seq_ids_i32 || !d->mtp_accept_src_rows_i64 ||
+        !d->mtp_qsl_i32 || !d->mtp_bt_i32 || !d->mtp_batch_last_rows_i64 ||
+        !d->mtp_tail_req_slots_i32 || !d->mtp_tail_positions_i32 || !d->mtp_tail_slot_mapping_i64) {
+        return -1;
+    }
+    if (d->num_seqs <= 0 || d->mtp_bucket < d->num_seqs || d->mtp_bucket > 128) return -1;
+    if (d->k_draft <= 0 || d->k_draft > 3) return -1;
+    const int64_t mtp_max_rows = static_cast<int64_t>(d->mtp_bucket) * static_cast<int64_t>(d->k_draft + 1);
+    if (mtp_max_rows <= 0 || mtp_max_rows > 1024) return -1;
+    if (d->total_verify_rows <= 0 || d->total_verify_rows > mtp_max_rows) return -1;
+    if (d->active_pages <= 0 || d->active_pages > 2048 || d->bt_stride < d->active_pages) return -1;
+    if (d->page_block_tokens <= 0 || d->dummy_slot < 0 || d->dummy_kv_page < 0 ||
+        d->tail_stride < d->mtp_bucket) return -1;
+    RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_stage_verify_rollback_mtp)(
+        1u, reinterpret_cast<aclrtStream>(stream),
+        mut(d->out_tokens_i32), mut(d->token_ids_i64), mut(d->positions_i32),
+        mut(d->req_slots_i32), mut(d->qsl_i32), mut(d->runner_bt_i32),
+        d->rb_dst_i32, d->rb_src_i32,
+        d->mtp_tokens_i64, d->mtp_positions_i32, d->mtp_req_slots_i32,
+        d->mtp_slot_mapping_i64, d->mtp_row_seq_ids_i32, d->mtp_accept_src_rows_i64,
+        d->mtp_qsl_i32, d->mtp_bt_i32, d->mtp_batch_last_rows_i64,
+        d->mtp_tail_req_slots_i32, d->mtp_tail_positions_i32, d->mtp_tail_slot_mapping_i64,
+        d->num_seqs, d->mtp_bucket, d->total_verify_rows, d->k_draft,
+        d->bt_stride, d->active_pages, d->page_block_tokens,
+        d->dummy_slot, d->dummy_kv_page, d->tail_stride));
+    return 0;
 }
 
 }  // extern "C"

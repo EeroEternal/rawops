@@ -28,6 +28,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace qwen4_native {
@@ -254,6 +255,87 @@ struct LayerWeights {
     MoeWeights moe;
 };
 
+struct MtpWeights {
+    bool         present = false;
+    void*        pre_fc_norm_emb_w = nullptr; // [H] BF16
+    void*        pre_fc_norm_hid_w = nullptr; // [hc_hidden] BF16
+    void*        fc_emb_nz = nullptr;         // FRACTAL_NZ (trans_b=0): [H, H]
+    void*        fc_hid_nz = nullptr;         // FRACTAL_NZ (trans_b=0): [H, H]
+    LayerWeights layer;                       // mtp.layers.0 (QSA + MoE + HC)
+    HcWeights    final_hc;                    // mtp.hyper_connection_mixer (has_inject=false)
+};
+
+struct MtpState {
+    MtpWeights w;
+    // Own single-layer QSA KV / indexer cache
+    void* k_cache = nullptr;
+    void* v_cache = nullptr;
+    void* idx_k_comp_cache = nullptr;
+    void* idx_k_tails = nullptr;
+
+    // Staging NPU buffers (also written directly by rawops_q4_stage_verify_rollback_mtp)
+    void* tokens_npu = nullptr;           // [mt] I64
+    void* positions_npu = nullptr;        // [mt] I32
+    void* req_slots_npu = nullptr;        // [max_seqs] I32
+    void* slot_mapping_npu = nullptr;     // [mt] I64
+    void* row_seq_ids_npu = nullptr;      // [mt] I32
+    void* accept_src_rows_npu = nullptr;  // [mt] I64
+    void* qsl_npu = nullptr;              // [max_seqs + 1] I32
+    void* block_table_npu = nullptr;      // [max_seqs, max_pages_per_seq] I32
+    void* batch_last_rows_npu = nullptr;  // [max_seqs] I64
+    void* tail_req_slots_npu = nullptr;   // [max_seqs] I32
+    void* tail_positions_npu = nullptr;   // [max(1, k_max - 1), max_seqs] I32
+    void* tail_slot_mapping_npu = nullptr;// [max(1, k_max - 1), max_seqs] I64
+
+    // Pinned host staging buffers for eager / post-prefill MTP drafting
+    int64_t* h_tokens = nullptr;
+    int32_t* h_positions = nullptr;
+    int32_t* h_req_slots = nullptr;
+    int64_t* h_slot_mapping = nullptr;
+    int32_t* h_row_seq_ids = nullptr;
+    int64_t* h_accept_src_rows = nullptr;
+    int32_t* h_qsl = nullptr;
+    int32_t* h_block_table = nullptr;
+    int64_t* h_batch_last_rows = nullptr;
+    int32_t* h_tail_req_slots = nullptr;
+    int32_t* h_tail_positions = nullptr;
+    int64_t* h_tail_slot_mapping = nullptr;
+
+    // MTP activation & pruning workspaces
+    void* emb_buf = nullptr;              // [mt, H] BF16
+    void* e_norm_buf = nullptr;           // [mt, H] BF16
+    void* h_norm_buf = nullptr;           // [mt, hc_h] BF16
+    void* fc_emb_buf = nullptr;           // [mt, H] BF16
+    void* fc_hid_buf = nullptr;           // [mt, hc_h] BF16
+    void* hyper_buf = nullptr;            // [mt, hc_h] BF16
+    void* hc_norm_buf = nullptr;          // [mt, hc_h] BF16
+    void* accept_h_buf = nullptr;         // [mt, hc_h] BF16
+    void* step_multi_h_buf = nullptr;     // [max_seqs, hc_h] BF16
+    void* saved_idx_k_tail_buf = nullptr; // [max_seqs, 3, 128] BF16
+    void* step_tok_i64_buf = nullptr;     // [max_seqs] I64
+    void* draft_out_tokens_npu = nullptr; // [k_max, max_seqs] I32
+    int32_t* h_draft_out_tokens = nullptr;// [k_max, max_seqs] I32 pinned
+    void* top2_out_npu = nullptr;         // [max_seqs, 2] I32
+    void* top2_lp_npu = nullptr;          // [max_seqs, 2] U32
+
+    // Post-prologue Step-0 last-row pruning buffers (rows -> num_seqs)
+    void* step0_q_buf = nullptr;          // [max_seqs, n_q_local, 256] BF16
+    void* step0_g_buf = nullptr;          // [max_seqs, n_q_local, 256] BF16
+    void* step0_iq_buf = nullptr;         // [max_seqs, 4, 128] BF16
+    void* step0_pos_buf = nullptr;        // [max_seqs] I32
+    void* step0_rseq_buf = nullptr;       // [max_seqs] I32
+    void* step0_inj_buf = nullptr;        // [max_seqs, 4] BF16
+    void* step0_hyper_buf = nullptr;      // [max_seqs, hc_h] BF16
+
+    // Pre-allocated chunked-prefill pending tail cache (zero runtime alloc)
+    void* pending_tail_h_pool = nullptr;  // [max_seqs, hc_h] BF16
+    std::vector<int32_t> pending_tail_pos;// [max_seqs] (-1 = none)
+    std::unordered_set<int32_t> bypassed_slots;
+
+    // Captured MTP full ACLGraphs: key = (tier << 24 | k << 16 | b), tier=0 for dense
+    std::unordered_map<uint64_t, aclmdlRI> full_graphs;
+};
+
 // ============================================================================
 // Native Qwen3.8-Flash-Next Engine
 // ============================================================================
@@ -268,6 +350,7 @@ public:
     int32_t rank = 0;
     int32_t world_size = 1;
     int32_t max_seqs = 128;
+    int32_t max_sample_rows = 128;
     int32_t max_step_tokens = 4096;
     int32_t max_pages_per_seq = 256;
     int32_t page_block_tokens = 16;
@@ -275,6 +358,15 @@ public:
     int32_t dummy_kv_page = 4096;
     int32_t dummy_slot = 128;
     bool    use_graph = true;
+
+    // Speculative Decoding (MTP-3) configuration
+    int32_t num_spec_tokens = 0;          // 0 = disabled, 1..3 = MTP-K enabled
+    int32_t mtp_max_batch_size = 64;
+    int32_t spec_high_batch_threshold = 0;
+    int32_t high_batch_spec_tokens = 0;
+    int32_t save_max_slots = 0;           // max_seqs * 4 (conv/tails/ple)
+    int32_t save_max_slots_ssm = 0;       // max_seqs (compact GDN delta rollback)
+    MtpState mtp;
 
     // TP / EP derived geometry
     int32_t n_q_local = 0;
@@ -326,16 +418,35 @@ public:
     // Precomputed RoPE table [max_model_len + 64, 64] FP32
     void* cos_sin_table = nullptr;
 
-    // Recurrent & KV caches
+    // Recurrent & KV caches (contiguous multi-layer slabs for single-launch batch rollback)
     std::vector<void*> k_caches;           // [num_qsa_layers] each [num_pages, 16, 256] BF16
     std::vector<void*> v_caches;           // [num_qsa_layers] each [num_pages, 16, 256] BF16
     std::vector<void*> idx_k_comp_caches;  // [num_qsa_layers] each [num_pages, 4, 128] BF16
-    std::vector<void*> idx_k_tails;        // [num_qsa_layers] each [state_slots, 3, 128] BF16
-    std::vector<void*> gdn_conv_states;    // [num_gdn_layers] each [state_slots, 3, gdn_conv_dim] BF16
-    std::vector<void*> gdn_ssm_states;     // [num_gdn_layers] each [state_slots, n_v_local, 128, 128] FP32
+    void* idx_k_tails_slab = nullptr;      // [num_qsa_layers, state_slots, 3, 128] BF16
+    std::vector<void*> idx_k_tails;        // [num_qsa_layers] slice ptrs into idx_k_tails_slab
+    void* gdn_conv_slab = nullptr;         // [num_gdn_layers, state_slots, 3|4, gdn_conv_dim] BF16
+    std::vector<void*> gdn_conv_states;    // [num_gdn_layers] slice ptrs into gdn_conv_slab
+    void* gdn_ssm_slab = nullptr;          // [num_gdn_layers, state_slots, n_v_local, 128, 128] FP32
+    std::vector<void*> gdn_ssm_states;     // [num_gdn_layers] slice ptrs into gdn_ssm_slab
     void* ple_conv_state = nullptr;        // [state_slots, 9, hc_hidden] BF16
     void* ple_tok_hist = nullptr;          // [state_slots, 2] I64
     void* slot_last_tok_npu = nullptr;     // [state_slots] I64
+
+    // Compact delta-rollback save pools (allocated when num_spec_tokens > 0)
+    void* save_gdn_ssm_slab = nullptr;        // [num_gdn_layers, save_max_slots_ssm, n_v_local, 128, 128] FP32
+    std::vector<void*> save_gdn_ssm_states;
+    void* save_gdn_ssm_deltas_slab = nullptr; // [num_gdn_layers, save_max_slots_ssm, n_v_local, 3, 264] FP32
+    std::vector<void*> save_gdn_ssm_deltas;
+    void* save_gdn_conv_slab = nullptr;       // [num_gdn_layers, save_max_slots, 3, gdn_conv_dim] BF16
+    std::vector<void*> save_gdn_conv_states;
+    void* save_idx_k_tails_slab = nullptr;    // [num_qsa_layers, save_max_slots, 3, 128] BF16
+    std::vector<void*> save_idx_k_tails;
+    void* save_ple_conv_state = nullptr;      // [save_max_slots, 9, hc_hidden] BF16
+    void* save_ple_tok_hist = nullptr;        // [save_max_slots, 2] I64
+    void* rb_dst_npu = nullptr;               // [max_seqs] I32
+    void* rb_src_npu = nullptr;               // [max_seqs] I32
+    int32_t* h_rb_dst = nullptr;
+    int32_t* h_rb_src = nullptr;
 
     // Step metadata device buffers
     void* token_ids_npu = nullptr;         // [max_step_tokens] I64
@@ -460,6 +571,8 @@ public:
     // Captured long-context sparse decode ACLGraphs keyed by (tier << 16 | b)
     std::vector<int32_t> longctx_tiers;
     std::unordered_map<uint64_t, aclmdlRI> longctx_decode_graphs;
+    // Captured verify ACLGraphs keyed by (tier << 24 | k << 16 | b), tier=0 for dense
+    std::unordered_map<uint64_t, aclmdlRI> verify_graphs;
 
     // Reusable temp staging buffer during weight load (freed after load)
     void*  d_stage = nullptr;
@@ -887,6 +1000,39 @@ public:
         return m;
     }
 
+    // Load 1-layer QSA+MoE Multi-Token Predictor weights (`mtp.*`)
+    MtpWeights load_mtp(SafetensorsRepo& repo) {
+        MtpWeights mw{};
+        if (!repo.has("mtp.pre_fc_norm_embedding.weight") ||
+            !repo.has("mtp.pre_fc_norm_hidden.weight") ||
+            !repo.has("mtp.fc_embedding.weight") ||
+            !repo.has("mtp.fc_hidden.weight")) {
+            std::fprintf(stderr, "[qwen4_engine][rank=%d] FATAL MTP enabled but checkpoint missing mtp.* tensors!\n", rank);
+            std::exit(2);
+        }
+        int32_t H = cfg.hidden_size;
+        std::vector<uint16_t> ne, nh, fce, fch;
+        if (!repo.read_bf16_slice0("mtp.pre_fc_norm_embedding.weight", 0, -1, ne)) std::exit(2);
+        if (!repo.read_bf16_slice0("mtp.pre_fc_norm_hidden.weight", 0, -1, nh)) std::exit(2);
+        if (!repo.read_bf16_slice0("mtp.fc_embedding.weight", 0, -1, fce)) std::exit(2);
+        if (!repo.read_bf16_slice0("mtp.fc_hidden.weight", 0, -1, fch)) std::exit(2);
+        mw.pre_fc_norm_emb_w = upload_raw(ne.data(), ne.size() * 2);
+        mw.pre_fc_norm_hid_w = upload_raw(nh.data(), nh.size() * 2);
+        mw.fc_emb_nz = upload_bf16_as_nz(fce.data(), H, H, 1);
+        mw.fc_hid_nz = upload_bf16_as_nz(fch.data(), H, H, 1);
+
+        std::string lp = "mtp.layers.0.";
+        mw.layer.layer_idx = 0;
+        mw.layer.is_qsa = true;
+        mw.layer.attn_hc = load_hc(repo, lp + "attn_hyper_connection.", true);
+        mw.layer.mlp_hc  = load_hc(repo, lp + "mlp_hyper_connection.", true);
+        mw.layer.qsa     = load_qsa(repo, lp + "self_attn.", 0);
+        mw.layer.moe     = load_moe(repo, lp + "mlp.");
+        mw.final_hc      = load_hc(repo, "mtp.hyper_connection_mixer.", false);
+        mw.present       = true;
+        return mw;
+    }
+
     // Build BF16-exact NeoX partial RoPE table [max_pos, 64] FP32
     void build_cos_sin_table() {
         int32_t max_pos = max_model_len + 64;
@@ -936,6 +1082,39 @@ public:
         }
         if (const char* gf = std::getenv("XENGINE_RAWOPS_GDN_FUSED"); gf && std::atoi(gf) == 0) {
             enable_gdn_fused = false;
+        }
+        // Speculative decoding (MTP-3) configuration from xe-scheduler env vars
+        if (const char* sm = std::getenv("XENGINE_SPEC_METHOD"); sm && std::strcmp(sm, "mtp") == 0) {
+            if (const char* ns = std::getenv("XENGINE_NUM_SPEC_TOKENS"); ns && ns[0]) {
+                num_spec_tokens = std::atoi(ns);
+            }
+            if (num_spec_tokens < 0 || num_spec_tokens > 3) {
+                std::fprintf(stderr, "[qwen4_engine][rank=%d] FATAL unsupported XENGINE_NUM_SPEC_TOKENS=%d (supported 1..3)\n",
+                             rank, num_spec_tokens);
+                return false;
+            }
+        }
+        if (const char* mb = std::getenv("XENGINE_MAX_SPEC_BATCH_SIZE"); mb && mb[0]) {
+            int32_t v = std::atoi(mb);
+            if (v > 0) mtp_max_batch_size = v;
+        }
+        if (const char* hbt = std::getenv("XENGINE_SPEC_HIGH_BATCH_THRESHOLD"); hbt && hbt[0]) {
+            spec_high_batch_threshold = std::max(0, std::atoi(hbt));
+        }
+        if (const char* hbk = std::getenv("XENGINE_SPEC_HIGH_BATCH_TOKENS"); hbk && hbk[0]) {
+            high_batch_spec_tokens = std::clamp(std::atoi(hbk), 0, num_spec_tokens);
+        }
+        if (num_spec_tokens > 0) {
+            // Compact rollback uses 3-slot linear gdn_conv_states (ring4 = 0).
+            enable_gdn_fused = false;
+            save_max_slots = max_seqs * 4;
+            save_max_slots_ssm = max_seqs;
+        }
+        max_sample_rows = std::max(max_seqs,
+                                   std::min(max_step_tokens, static_cast<int32_t>(sb.max_decoder_rows)));
+        if (num_spec_tokens > 0) {
+            max_sample_rows = std::max(max_sample_rows,
+                                       std::min(max_step_tokens, max_seqs * (num_spec_tokens + 1)));
         }
 
         if (world_size <= 0 || world_size > 16 || rank < 0 || rank >= world_size) {
@@ -1010,6 +1189,10 @@ public:
         e_lo = rank * e_per_rank;
         vocab_per_rank = cfg.vocab_size / world_size;
         max_model_len = std::min(cfg.max_position_embeddings, max_pages_per_seq * page_block_tokens);
+        if (const char* mml = std::getenv("XENGINE_MAX_MODEL_LEN"); mml && mml[0]) {
+            int32_t env_len = std::atoi(mml);
+            if (env_len > 0) max_model_len = std::min(max_model_len, env_len);
+        }
         topk_blocks = cfg.indexer_budget / cfg.indexer_compress_ratio;
         max_idx_blocks = std::max(topk_blocks, (max_pages_per_seq * page_block_tokens) / cfg.indexer_compress_ratio);
         mask_words = (cfg.vocab_size + 31) / 32;
@@ -1039,6 +1222,11 @@ public:
         if (!ops.has_qwen4()) {
             std::fprintf(stderr, "[qwen4_engine][rank=%d] FATAL library %s missing required rawops/rawops_q4_* symbols!\n",
                          rank, lib_path);
+            return false;
+        }
+        if (num_spec_tokens > 0 && !ops.has_qwen4_mtp()) {
+            std::fprintf(stderr, "[qwen4_engine][rank=%d] FATAL MTP-%d requested but %s missing MTP/rollback symbols!\n",
+                         rank, num_spec_tokens, lib_path);
             return false;
         }
         if (!ops.q4_gdn_decode_fused) enable_gdn_fused = false;
@@ -1223,6 +1411,14 @@ public:
         }
         num_gdn_layers = gdn_cnt;
         num_qsa_layers = qsa_cnt;
+        if (num_spec_tokens > 0) {
+            mtp.w = load_mtp(repo);
+            if (rank == 0) {
+                double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                std::fprintf(stderr, "[qwen4_engine][rank=0] loaded MTP-%d predictor weights (%.1fs)\n",
+                             num_spec_tokens, el);
+            }
+        }
         repo.close_all();
         free_stage();
 
@@ -1231,12 +1427,18 @@ public:
             size_t free_b = 0, tot_b = 0;
             if (rt.aclrtGetMemInfo && rt.aclrtGetMemInfo(1, &free_b, &tot_b) == ACL_SUCCESS && free_b > 0) {
                 double util = std::clamp(static_cast<double>(gpu_mem_util), 0.50, 0.95);
-                // Reserve ~5 GiB for GDN/PLE recurrent states, activation workspaces, and ACLGraph overhead
+                // Reserve HBM for GDN/PLE recurrent states, MTP rollback save pools, activation workspaces, and ACLGraph overhead
                 size_t state_ws_reserve = static_cast<size_t>(max_seqs + 1) * num_gdn_layers * n_v_local * 128 * 128 * 4 +
                                           (3ull * 1024ull * 1024ull * 1024ull);
+                if (num_spec_tokens > 0) {
+                    state_ws_reserve += static_cast<size_t>(save_max_slots_ssm) * num_gdn_layers * n_v_local * 128 * 128 * 4 +
+                                        static_cast<size_t>(save_max_slots) * (num_gdn_layers * 3 * gdn_conv_dim + 9 * cfg.hc_hidden()) * 2 +
+                                        (1ull * 1024ull * 1024ull * 1024ull);
+                }
                 size_t budget = static_cast<size_t>(static_cast<double>(free_b) * util);
                 size_t kv_budget = (budget > state_ws_reserve) ? (budget - state_ws_reserve) : (512ull * 1024 * 1024);
-                size_t per_page = static_cast<size_t>(num_qsa_layers) *
+                int32_t total_kv_layers = num_qsa_layers + (mtp.w.present ? 1 : 0);
+                size_t per_page = static_cast<size_t>(total_kv_layers) *
                     (static_cast<size_t>(n_kv_local) * 2 * page_block_tokens * cfg.head_dim * 2 +
                      static_cast<size_t>(page_block_tokens / cfg.indexer_compress_ratio) * cfg.indexer_head_dim * 2);
                 int32_t cal = static_cast<int32_t>(kv_budget / std::max<size_t>(1, per_page));
@@ -1275,9 +1477,12 @@ public:
             shm_barrier("load_done");
         }
 
-        // 5. Capture decode ACLGraphs (if enabled)
+        // 5. Capture decode & MTP/verify ACLGraphs (if enabled)
         if (use_graph && rt.has_graph()) {
             capture_decode_graphs();
+            if (num_spec_tokens > 0 && mtp.w.present) {
+                capture_mtp_graphs();
+            }
         }
         if (world_size > 1) {
             size_t prev_n = barrier_files.size();
@@ -1300,12 +1505,14 @@ public:
             std::fprintf(stderr,
                          "[qwen4_engine] READY in %.2fs | soc=%s TP=%d EP=%d L=%d (GDN=%d QSA=%d) "
                          "PLE=%d E_loc=%d kv_pages=%d max_ctx=%d free_hbm=%u/%u MiB "
-                         "graphs=%zu lc_graphs=%zu sampler=%d\n",
+                         "graphs=%zu lc_graphs=%zu mtp=%d (v_graphs=%zu m_graphs=%zu) sampler=%d\n",
                          total_s, info.soc_name, world_size, world_size,
                          cfg.num_hidden_layers, num_gdn_layers, num_qsa_layers,
                          ple.present ? 1 : 0, e_per_rank, num_kv_pages, max_model_len,
                          free_vram_mb, total_vram_mb, decode_graphs.size(),
-                         longctx_decode_graphs.size(), ops.q4_tp_sample_prep ? 1 : 0);
+                         longctx_decode_graphs.size(), num_spec_tokens,
+                         verify_graphs.size(), mtp.full_graphs.size(),
+                         ops.q4_tp_sample_prep ? 1 : 0);
         }
         return true;
     }
@@ -1318,7 +1525,7 @@ public:
         int32_t hc_h = cfg.hc_hidden();
         int32_t I = cfg.moe_intermediate_size;
 
-        // QSA caches
+        // QSA caches (contiguous multi-layer idx_k_tails slab for single-launch batch rollback)
         k_caches.resize(num_qsa_layers);
         v_caches.resize(num_qsa_layers);
         idx_k_comp_caches.resize(num_qsa_layers);
@@ -1326,22 +1533,25 @@ public:
         size_t kv_bytes = static_cast<size_t>(n_kv_local) * num_pages * page_block_tokens * cfg.head_dim * 2;
         size_t ic_bytes = static_cast<size_t>(num_pages) * (page_block_tokens / cfg.indexer_compress_ratio) * cfg.indexer_head_dim * 2;
         size_t it_bytes = static_cast<size_t>(state_slots) * (cfg.indexer_compress_ratio - 1) * cfg.indexer_head_dim * 2;
+        idx_k_tails_slab = dalloc(static_cast<size_t>(num_qsa_layers) * it_bytes, true);
         for (int32_t l = 0; l < num_qsa_layers; ++l) {
             k_caches[l]          = dalloc(kv_bytes, true);
             v_caches[l]          = dalloc(kv_bytes, true);
             idx_k_comp_caches[l] = dalloc(ic_bytes, true);
-            idx_k_tails[l]       = dalloc(it_bytes, true);
+            idx_k_tails[l]       = q4_byte_off(idx_k_tails_slab, static_cast<size_t>(l) * it_bytes);
         }
 
-        // GDN states
+        // GDN states (contiguous multi-layer slabs for single-launch batch rollback)
         gdn_conv_states.resize(num_gdn_layers);
         gdn_ssm_states.resize(num_gdn_layers);
         size_t gdn_conv_slots = enable_gdn_fused ? 4u : 3u;
         size_t gc_bytes = static_cast<size_t>(state_slots) * gdn_conv_slots * gdn_conv_dim * 2;
         size_t gs_bytes = static_cast<size_t>(state_slots) * n_v_local * 128 * 128 * 4;
+        gdn_conv_slab = dalloc(static_cast<size_t>(num_gdn_layers) * gc_bytes, true);
+        gdn_ssm_slab  = dalloc(static_cast<size_t>(num_gdn_layers) * gs_bytes, true);
         for (int32_t l = 0; l < num_gdn_layers; ++l) {
-            gdn_conv_states[l] = dalloc(gc_bytes, true);
-            gdn_ssm_states[l]  = dalloc(gs_bytes, true);
+            gdn_conv_states[l] = q4_byte_off(gdn_conv_slab, static_cast<size_t>(l) * gc_bytes);
+            gdn_ssm_states[l]  = q4_byte_off(gdn_ssm_slab,  static_cast<size_t>(l) * gs_bytes);
         }
 
         // PLE states
@@ -1359,11 +1569,11 @@ public:
         token_ids_npu        = dalloc(static_cast<size_t>(mt) * 8, true);
         positions_npu        = dalloc(static_cast<size_t>(mt) * 4, true);
         req_slots_npu        = dalloc(static_cast<size_t>(max_seqs) * 4, true);
-        sample_req_slots_npu = dalloc(static_cast<size_t>(max_seqs) * 4, true);
+        sample_req_slots_npu = dalloc(static_cast<size_t>(max_sample_rows) * 4, true);
         slot_mapping_npu     = dalloc(static_cast<size_t>(mt) * 8, true);
         qsl_npu              = dalloc(static_cast<size_t>(max_seqs + 1) * 4, true);
         tok_to_seq_npu       = dalloc(static_cast<size_t>(mt) * 4, true);
-        sample_rows_npu      = dalloc(static_cast<size_t>(max_seqs) * 8, true);
+        sample_rows_npu      = dalloc(static_cast<size_t>(max_sample_rows) * 8, true);
         block_table_npu      = dalloc(static_cast<size_t>(max_seqs) * max_pages_per_seq * 4, true);
 
         // Immutable identity decode_qsl & decode_tok_to_seq
@@ -1378,15 +1588,15 @@ public:
         h_tokens           = halloc_pinned<int64_t>(mt);
         h_positions        = halloc_pinned<int32_t>(mt);
         h_req_slots        = halloc_pinned<int32_t>(max_seqs);
-        h_sample_req_slots = halloc_pinned<int32_t>(max_seqs);
+        h_sample_req_slots = halloc_pinned<int32_t>(max_sample_rows);
         h_slot_mapping     = halloc_pinned<int64_t>(mt);
         h_qsl              = halloc_pinned<int32_t>(max_seqs + 1);
         h_tok_to_seq       = halloc_pinned<int32_t>(mt);
-        h_sample_rows      = halloc_pinned<int64_t>(max_seqs);
+        h_sample_rows      = halloc_pinned<int64_t>(max_sample_rows);
         h_block_table      = halloc_pinned<int32_t>(static_cast<size_t>(max_seqs) * max_pages_per_seq);
         std::fill_n(h_block_table, static_cast<size_t>(max_seqs) * max_pages_per_seq, dummy_kv_page);
-        h_out_tokens       = halloc_pinned<int32_t>(static_cast<size_t>(max_seqs) * 2);
-        h_out_logprobs     = halloc_pinned<uint32_t>(static_cast<size_t>(max_seqs) * 2);
+        h_out_tokens       = halloc_pinned<int32_t>(static_cast<size_t>(max_sample_rows) * 2);
+        h_out_logprobs     = halloc_pinned<uint32_t>(static_cast<size_t>(max_sample_rows) * 2);
 
         // Activation workspaces
         hyper_buf    = dalloc(static_cast<size_t>(mt) * hc_h * 2, false);
@@ -1443,17 +1653,113 @@ public:
         moe_a2_sc    = dalloc(static_cast<size_t>(MOE_MAX_SLOTS) * 16 * 4, false);
         moe_c2_i32   = dalloc(static_cast<size_t>(MOE_MAX_SLOTS) * 16 * H * 4, false);
 
-        sample_h_buf             = dalloc(static_cast<size_t>(max_seqs) * H * 2, false);
-        local_logits_buf         = dalloc(static_cast<size_t>(max_seqs) * vocab_per_rank * 2, false);
-        top2_pack_buf            = dalloc(static_cast<size_t>(max_seqs) * 8 * 4, false);
-        out_tokens_npu           = dalloc(static_cast<size_t>(max_seqs) * 2 * 4, true);
-        out_logprobs_npu         = dalloc(static_cast<size_t>(max_seqs) * 2 * 4, true);
+        sample_h_buf             = dalloc(static_cast<size_t>(max_sample_rows) * H * 2, false);
+        local_logits_buf         = dalloc(static_cast<size_t>(max_sample_rows) * vocab_per_rank * 2, false);
+        top2_pack_buf            = dalloc(static_cast<size_t>(max_sample_rows) * 8 * 4, false);
+        out_tokens_npu           = dalloc(static_cast<size_t>(max_sample_rows) * 2 * 4, true);
+        out_logprobs_npu         = dalloc(static_cast<size_t>(max_sample_rows) * 2 * 4, true);
 
-        sample_pack_local_npu    = dalloc(static_cast<size_t>(max_seqs) * RAWOPS_Q4_SAMPLE_PACK_WORDS * 4, false);
-        sample_pack_gathered_npu = dalloc(static_cast<size_t>(max_seqs) * world_size * RAWOPS_Q4_SAMPLE_PACK_WORDS * 4, false);
-        samp_temps_npu           = dalloc(static_cast<size_t>(max_seqs) * 4, true);
-        h_samp_temps             = halloc_pinned<float>(max_seqs);
-        h_samp_gathered          = halloc_pinned<int32_t>(static_cast<size_t>(max_seqs) * world_size * RAWOPS_Q4_SAMPLE_PACK_WORDS);
+        sample_pack_local_npu    = dalloc(static_cast<size_t>(max_sample_rows) * RAWOPS_Q4_SAMPLE_PACK_WORDS * 4, false);
+        sample_pack_gathered_npu = dalloc(static_cast<size_t>(max_sample_rows) * world_size * RAWOPS_Q4_SAMPLE_PACK_WORDS * 4, false);
+        samp_temps_npu           = dalloc(static_cast<size_t>(max_sample_rows) * 4, true);
+        h_samp_temps             = halloc_pinned<float>(max_sample_rows);
+        h_samp_gathered          = halloc_pinned<int32_t>(static_cast<size_t>(max_sample_rows) * world_size * RAWOPS_Q4_SAMPLE_PACK_WORDS);
+
+        // Speculative decoding (MTP-3) rollback save pools & MTP KV/staging/activation workspaces
+        if (num_spec_tokens > 0 && mtp.w.present) {
+            constexpr int32_t kGdnDeltaStride = 264;
+            size_t sv_ssm_l = static_cast<size_t>(save_max_slots_ssm) * n_v_local * 128 * 128 * 4;
+            size_t sv_del_l = static_cast<size_t>(save_max_slots_ssm) * n_v_local * 3 * kGdnDeltaStride * 4;
+            size_t sv_cnv_l = static_cast<size_t>(save_max_slots) * 3 * gdn_conv_dim * 2;
+            size_t sv_ikt_l = static_cast<size_t>(save_max_slots) * (cfg.indexer_compress_ratio - 1) * cfg.indexer_head_dim * 2;
+
+            save_gdn_ssm_slab        = dalloc(static_cast<size_t>(num_gdn_layers) * sv_ssm_l, true);
+            save_gdn_ssm_deltas_slab = dalloc(static_cast<size_t>(num_gdn_layers) * sv_del_l, true);
+            save_gdn_conv_slab       = dalloc(static_cast<size_t>(num_gdn_layers) * sv_cnv_l, true);
+            save_idx_k_tails_slab    = dalloc(static_cast<size_t>(num_qsa_layers) * sv_ikt_l, true);
+            save_gdn_ssm_states.resize(num_gdn_layers);
+            save_gdn_ssm_deltas.resize(num_gdn_layers);
+            save_gdn_conv_states.resize(num_gdn_layers);
+            save_idx_k_tails.resize(num_qsa_layers);
+            for (int32_t l = 0; l < num_gdn_layers; ++l) {
+                save_gdn_ssm_states[l]  = q4_byte_off(save_gdn_ssm_slab,        static_cast<size_t>(l) * sv_ssm_l);
+                save_gdn_ssm_deltas[l]  = q4_byte_off(save_gdn_ssm_deltas_slab, static_cast<size_t>(l) * sv_del_l);
+                save_gdn_conv_states[l] = q4_byte_off(save_gdn_conv_slab,       static_cast<size_t>(l) * sv_cnv_l);
+            }
+            for (int32_t l = 0; l < num_qsa_layers; ++l) {
+                save_idx_k_tails[l] = q4_byte_off(save_idx_k_tails_slab, static_cast<size_t>(l) * sv_ikt_l);
+            }
+            save_ple_conv_state = dalloc(static_cast<size_t>(save_max_slots) * 9 * hc_h * 2, true);
+            save_ple_tok_hist   = dalloc(static_cast<size_t>(save_max_slots) * 2 * 8, true);
+            rb_dst_npu          = dalloc(static_cast<size_t>(max_seqs) * 4, true);
+            rb_src_npu          = dalloc(static_cast<size_t>(max_seqs) * 4, true);
+            h_rb_dst            = halloc_pinned<int32_t>(max_seqs);
+            h_rb_src            = halloc_pinned<int32_t>(max_seqs);
+
+            // MTP single-layer KV/indexer cache
+            mtp.k_cache          = dalloc(kv_bytes, true);
+            mtp.v_cache          = dalloc(kv_bytes, true);
+            mtp.idx_k_comp_cache = dalloc(ic_bytes, true);
+            mtp.idx_k_tails      = dalloc(it_bytes, true);
+
+            // MTP staging NPU & pinned host buffers
+            int32_t k_max = std::max(1, num_spec_tokens);
+            int32_t tail_rows = std::max(1, k_max - 1);
+            mtp.tokens_npu            = dalloc(static_cast<size_t>(mt) * 8, true);
+            mtp.positions_npu         = dalloc(static_cast<size_t>(mt) * 4, true);
+            mtp.req_slots_npu         = dalloc(static_cast<size_t>(max_seqs) * 4, true);
+            mtp.slot_mapping_npu      = dalloc(static_cast<size_t>(mt) * 8, true);
+            mtp.row_seq_ids_npu       = dalloc(static_cast<size_t>(mt) * 4, true);
+            mtp.accept_src_rows_npu   = dalloc(static_cast<size_t>(mt) * 8, true);
+            mtp.qsl_npu               = dalloc(static_cast<size_t>(max_seqs + 1) * 4, true);
+            mtp.block_table_npu       = dalloc(static_cast<size_t>(max_seqs) * max_pages_per_seq * 4, true);
+            mtp.batch_last_rows_npu   = dalloc(static_cast<size_t>(max_seqs) * 8, true);
+            mtp.tail_req_slots_npu    = dalloc(static_cast<size_t>(max_seqs) * 4, true);
+            mtp.tail_positions_npu    = dalloc(static_cast<size_t>(tail_rows) * max_seqs * 4, true);
+            mtp.tail_slot_mapping_npu = dalloc(static_cast<size_t>(tail_rows) * max_seqs * 8, true);
+
+            mtp.h_tokens            = halloc_pinned<int64_t>(mt);
+            mtp.h_positions         = halloc_pinned<int32_t>(mt);
+            mtp.h_req_slots         = halloc_pinned<int32_t>(max_seqs);
+            mtp.h_slot_mapping      = halloc_pinned<int64_t>(mt);
+            mtp.h_row_seq_ids       = halloc_pinned<int32_t>(mt);
+            mtp.h_accept_src_rows   = halloc_pinned<int64_t>(mt);
+            mtp.h_qsl               = halloc_pinned<int32_t>(max_seqs + 1);
+            mtp.h_block_table       = halloc_pinned<int32_t>(static_cast<size_t>(max_seqs) * max_pages_per_seq);
+            std::fill_n(mtp.h_block_table, static_cast<size_t>(max_seqs) * max_pages_per_seq, dummy_kv_page);
+            mtp.h_batch_last_rows   = halloc_pinned<int64_t>(max_seqs);
+            mtp.h_tail_req_slots    = halloc_pinned<int32_t>(max_seqs);
+            mtp.h_tail_positions    = halloc_pinned<int32_t>(static_cast<size_t>(tail_rows) * max_seqs);
+            mtp.h_tail_slot_mapping = halloc_pinned<int64_t>(static_cast<size_t>(tail_rows) * max_seqs);
+
+            // MTP activation & Step-0 pruning workspaces
+            mtp.emb_buf              = dalloc(static_cast<size_t>(mt) * H * 2, false);
+            mtp.e_norm_buf           = dalloc(static_cast<size_t>(mt) * H * 2, false);
+            mtp.h_norm_buf           = dalloc(static_cast<size_t>(mt) * hc_h * 2, false);
+            mtp.fc_emb_buf           = dalloc(static_cast<size_t>(mt) * H * 2, false);
+            mtp.fc_hid_buf           = dalloc(static_cast<size_t>(mt) * hc_h * 2, false);
+            mtp.hyper_buf            = dalloc(static_cast<size_t>(mt) * hc_h * 2, false);
+            mtp.hc_norm_buf          = dalloc(static_cast<size_t>(mt) * hc_h * 2, false);
+            mtp.accept_h_buf         = dalloc(static_cast<size_t>(mt) * hc_h * 2, false);
+            mtp.step_multi_h_buf     = dalloc(static_cast<size_t>(max_seqs) * hc_h * 2, false);
+            mtp.saved_idx_k_tail_buf = dalloc(static_cast<size_t>(max_seqs) * 3 * cfg.indexer_head_dim * 2, true);
+            mtp.step_tok_i64_buf     = dalloc(static_cast<size_t>(max_seqs) * 8, true);
+            mtp.draft_out_tokens_npu = dalloc(static_cast<size_t>(k_max) * max_seqs * 4, true);
+            mtp.h_draft_out_tokens   = halloc_pinned<int32_t>(static_cast<size_t>(k_max) * max_seqs);
+            mtp.top2_out_npu         = dalloc(static_cast<size_t>(max_seqs) * 2 * 4, true);
+            mtp.top2_lp_npu          = dalloc(static_cast<size_t>(max_seqs) * 2 * 4, true);
+
+            mtp.step0_q_buf     = dalloc(static_cast<size_t>(max_seqs) * n_q_local * cfg.head_dim * 2, false);
+            mtp.step0_g_buf     = dalloc(static_cast<size_t>(max_seqs) * n_q_local * cfg.head_dim * 2, false);
+            mtp.step0_iq_buf    = dalloc(static_cast<size_t>(max_seqs) * cfg.indexer_n_heads * cfg.indexer_head_dim * 2, false);
+            mtp.step0_pos_buf   = dalloc(static_cast<size_t>(max_seqs) * 4, true);
+            mtp.step0_rseq_buf  = dalloc(static_cast<size_t>(max_seqs) * 4, true);
+            mtp.step0_inj_buf   = dalloc(static_cast<size_t>(max_seqs) * cfg.hc_count * 2, false);
+            mtp.step0_hyper_buf = dalloc(static_cast<size_t>(max_seqs) * hc_h * 2, false);
+
+            mtp.pending_tail_h_pool = dalloc(static_cast<size_t>(max_seqs) * hc_h * 2, false);
+            mtp.pending_tail_pos.assign(static_cast<size_t>(max_seqs), -1);
+        }
 
         q4_acl_check(rt.aclrtSynchronizeStream(stream), "alloc sync", rank);
     }
@@ -1487,6 +1793,21 @@ public:
         int64_t eos2[2] = {cfg.eos_token_id, cfg.eos_token_id};
         rt.aclrtMemcpy(q4_byte_off(ple_tok_hist, static_cast<size_t>(dummy_slot) * 16), 16,
                        eos2, 16, ACL_MEMCPY_HOST_TO_DEVICE);
+        if (mtp.w.present && mtp.k_cache) {
+            size_t t_off = static_cast<size_t>(dummy_slot) * (cfg.indexer_compress_ratio - 1) * cfg.indexer_head_dim * 2;
+            size_t t_sz  = static_cast<size_t>(cfg.indexer_compress_ratio - 1) * cfg.indexer_head_dim * 2;
+            rt.aclrtMemset(q4_byte_off(mtp.idx_k_tails, t_off), t_sz, 0, t_sz);
+            size_t p_off = static_cast<size_t>(dummy_kv_page) * page_block_tokens * cfg.head_dim * 2;
+            size_t p_sz  = static_cast<size_t>(page_block_tokens) * cfg.head_dim * 2;
+            size_t head_stride_b = static_cast<size_t>(num_kv_pages + 1) * page_block_tokens * cfg.head_dim * 2;
+            for (int32_t kh = 0; kh < n_kv_local; ++kh) {
+                rt.aclrtMemset(q4_byte_off(mtp.k_cache, static_cast<size_t>(kh) * head_stride_b + p_off), p_sz, 0, p_sz);
+                rt.aclrtMemset(q4_byte_off(mtp.v_cache, static_cast<size_t>(kh) * head_stride_b + p_off), p_sz, 0, p_sz);
+            }
+            size_t c_off = static_cast<size_t>(dummy_kv_page) * (page_block_tokens / cfg.indexer_compress_ratio) * cfg.indexer_head_dim * 2;
+            size_t c_sz  = static_cast<size_t>(page_block_tokens / cfg.indexer_compress_ratio) * cfg.indexer_head_dim * 2;
+            rt.aclrtMemset(q4_byte_off(mtp.idx_k_comp_cache, c_off), c_sz, 0, c_sz);
+        }
         q4_acl_check(rt.aclrtSynchronizeStream(stream), "zero_dummy sync", rank);
     }
 
@@ -1653,18 +1974,21 @@ public:
     }
 
     // Full 48-layer backbone forward -> final hidden [rows, H] in hc_mixed_buf
+    // Target post-Layer-47 4-stream hidden [rows, hc_hidden] remains intact in hyper_buf!
     void emit_forward_backbone(
         int32_t rows,
         int32_t num_seqs,
         bool is_decode,
         bool is_longctx,
-        int32_t max_kv_len)
+        int32_t max_kv_len,
+        bool save_states = false)
     {
         int32_t H = cfg.hidden_size;
         int32_t hc_h = cfg.hc_hidden();
         const void* qsl_ptr = is_decode ? decode_qsl_npu : qsl_npu;
         const void* tts_ptr = is_decode ? decode_tok_to_seq_npu : tok_to_seq_npu;
         int32_t qsa_splits = choose_qsa_splits(rows, is_decode, is_longctx, max_kv_len);
+        const uint32_t save_flag = save_states ? RAWOPS_Q4_SAVE_STATES : 0u;
 
         // 1. Token embedding + 4-stream broadcast
         {
@@ -1702,6 +2026,7 @@ public:
             if (i == cfg.ple_layer_idx && ple.present) {
                 rawops_q4_ple_ngram_desc_t pd{};
                 pd.struct_size = sizeof(pd);
+                pd.flags = save_flag;
                 pd.tokens_i64 = token_ids_npu;
                 pd.positions_i32 = positions_npu;
                 pd.qsl_i32 = qsl_ptr;
@@ -1721,6 +2046,7 @@ public:
                 pd.is_decode = is_decode ? 1 : 0;
                 pd.H = H;
                 pd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                pd.save_tok_hist_i64 = save_states ? save_ple_tok_hist : nullptr;
                 q4_op_check(ops.q4_ple_ngram_lookup(&pd, stream), "q4_ple_ngram_lookup");
 
                 emit_p2p_ar_bf16(ple_emb_buf, ple_ar_buf, rows);
@@ -1745,6 +2071,7 @@ public:
 
                 rawops_q4_ple_conv_desc_t cd{};
                 cd.struct_size = sizeof(cd);
+                cd.flags = save_flag;
                 cd.gv = ple_gv_buf;
                 cd.gvn = ple_gvn_buf;
                 cd.conv_w = ple.conv_w;
@@ -1758,6 +2085,7 @@ public:
                 cd.hc_hidden = hc_h;
                 cd.is_decode = is_decode ? 1 : 0;
                 cd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                cd.save_conv_state = save_states ? save_ple_conv_state : nullptr;
                 q4_op_check(ops.q4_ple_dilated_conv1d_add(&cd, stream), "q4_ple_dilated_conv1d_add");
 
                 {
@@ -1784,6 +2112,7 @@ public:
 
                 rawops_q4_qsa_prologue_desc_t qpd{};
                 qpd.struct_size = sizeof(qpd);
+                qpd.flags = save_flag;
                 qpd.qkv_idx = qkv_proj_buf;
                 qpd.q_norm_w = qsa.q_norm_w;
                 qpd.k_norm_w = qsa.k_norm_w;
@@ -1812,6 +2141,7 @@ public:
                 qpd.eps = cfg.rms_norm_eps;
                 qpd.is_decode = is_decode ? 1 : 0;
                 qpd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                qpd.save_idx_k_tails = save_states ? save_idx_k_tails[ql] : nullptr;
                 q4_op_check(ops.q4_qsa_prologue(&qpd, stream), "q4_qsa_prologue");
 
                 const void* sparse_ptr = nullptr;
@@ -1870,7 +2200,7 @@ public:
                     (!is_decode || is_longctx || rows >= qsa_cube_min_batch);
                 if (use_cube_qsa) {
                     int32_t cube_splits = 1;
-                    if (is_decode && rows <= 16) {
+                    if ((is_decode || save_states) && rows <= 16) {
                         int32_t eff_kv = is_longctx ? (sparse_k * 4) : max_kv_len;
                         int32_t kv_blks = (eff_kv + 63) / 64;
                         if (kv_blks >= 4) {
@@ -1883,7 +2213,7 @@ public:
                     }
                     rawops_q4_qsa_gqa_cube_desc_t cqd{};
                     cqd.struct_size = sizeof(cqd);
-                    cqd.flags = (!is_decode && !is_longctx) ? RAWOPS_Q4_QSA_CUBE_GROUP_Q : 0u;
+                    cqd.flags = (!is_decode && !is_longctx && cube_splits == 1) ? RAWOPS_Q4_QSA_CUBE_GROUP_Q : 0u;
                     cqd.q = q_buf;
                     cqd.gate = gate_buf;
                     cqd.k_cache = k_caches[ql];
@@ -1938,7 +2268,7 @@ public:
                 int32_t gl = gdn.gdn_idx;
                 emit_gemm_nz_nt(hc_mixed_buf, gdn.w_qkvzba_nz, qkv_proj_buf, rows, gdn_proj_dim_pad, H);
 
-                if (is_decode && enable_gdn_fused) {
+                if (is_decode && enable_gdn_fused && !save_states) {
                     rawops_q4_gdn_decode_fused_desc_t fd{};
                     fd.struct_size = sizeof(fd);
                     fd.qkvzba = qkv_proj_buf;
@@ -1963,7 +2293,7 @@ public:
                 } else {
                     rawops_q4_gdn_conv_desc_t gcd{};
                     gcd.struct_size = sizeof(gcd);
-                    gcd.flags = enable_gdn_fused ? RAWOPS_Q4_GDN_RING4 : 0u;
+                    gcd.flags = (enable_gdn_fused ? RAWOPS_Q4_GDN_RING4 : 0u) | save_flag;
                     gcd.qkvzba = qkv_proj_buf;
                     gcd.conv_w = gdn.conv_w;
                     gcd.conv_states = gdn_conv_states[gl];
@@ -1977,9 +2307,10 @@ public:
                     gcd.proj_dim = gdn_proj_dim_pad;
                     gcd.is_decode = is_decode ? 1 : 0;
                     gcd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                    gcd.save_conv_states = save_states ? save_gdn_conv_states[gl] : nullptr;
                     q4_op_check(ops.q4_gdn_conv1d(&gcd, stream), "q4_gdn_conv1d");
 
-                    if (!is_decode && enable_gdn_cube && ops.q4_gdn_prefill_cube != nullptr &&
+                    if (!save_states && !is_decode && enable_gdn_cube && ops.q4_gdn_prefill_cube != nullptr &&
                         rows >= gdn_cube_min_rows && num_seqs > 0 && (rows / num_seqs) >= 32) {
                         rawops_q4_gdn_prefill_cube_desc_t gdc{};
                         gdc.struct_size = sizeof(gdc);
@@ -2011,6 +2342,7 @@ public:
                     } else {
                         rawops_q4_gdn_rec_desc_t grd{};
                         grd.struct_size = sizeof(grd);
+                        grd.flags = save_flag;
                         grd.qkv_conv = gdn_conv_out_buf;
                         grd.qkvzba = qkv_proj_buf;
                         grd.ssm_states = gdn_ssm_states[gl];
@@ -2031,8 +2363,10 @@ public:
                         grd.eps = cfg.rms_norm_eps;
                         grd.gate_is_sigmoid = cfg.gate_is_sigmoid ? 1 : 0;
                         grd.is_decode = is_decode ? 1 : 0;
-                        grd.v_splits = choose_gdn_v_splits(num_seqs, is_decode);
+                        grd.v_splits = save_states ? 1 : choose_gdn_v_splits(num_seqs, is_decode);
                         grd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                        grd.save_ssm_states = save_states ? save_gdn_ssm_states[gl] : nullptr;
+                        grd.save_ssm_deltas = save_states ? save_gdn_ssm_deltas[gl] : nullptr;
                         q4_op_check(ops.q4_gdn_recurrence(&grd, stream), "q4_gdn_recurrence");
                     }
                 }
@@ -2144,6 +2478,1250 @@ public:
         td.world_size = world_size;
         td.max_aiv = static_cast<int32_t>(info.aiv_cores);
         q4_op_check(ops.q4_tp_top2_argmax(&td, stream), "q4_tp_top2_argmax");
+    }
+
+    // ========================================================================
+    // MTP-3 Speculative Decoding Helpers (Forward, Rollback, Graph Capture)
+    // ========================================================================
+    void h2d_async(void* dst, const void* src, size_t bytes) const {
+        if (bytes == 0) return;
+        if (rt.aclrtMemcpyAsync) {
+            q4_acl_check(rt.aclrtMemcpyAsync(dst, bytes, src, bytes, ACL_MEMCPY_HOST_TO_DEVICE, stream),
+                         "H2D async", rank);
+        } else {
+            q4_acl_check(rt.aclrtMemcpy(dst, bytes, src, bytes, ACL_MEMCPY_HOST_TO_DEVICE),
+                         "H2D sync", rank);
+        }
+    }
+
+    void d2h_async(void* dst, const void* src, size_t bytes) const {
+        if (bytes == 0) return;
+        if (rt.aclrtMemcpyAsync) {
+            q4_acl_check(rt.aclrtMemcpyAsync(dst, bytes, src, bytes, ACL_MEMCPY_DEVICE_TO_HOST, stream),
+                         "D2H async", rank);
+        } else {
+            q4_acl_check(rt.aclrtSynchronizeStream(stream), "pre-D2H sync", rank);
+            q4_acl_check(rt.aclrtMemcpy(dst, bytes, src, bytes, ACL_MEMCPY_DEVICE_TO_HOST),
+                         "D2H sync", rank);
+        }
+    }
+
+    void d2d_async(void* dst, const void* src, size_t bytes) const {
+        if (bytes == 0) return;
+        if (rt.aclrtMemcpyAsync) {
+            q4_acl_check(rt.aclrtMemcpyAsync(dst, bytes, src, bytes, ACL_MEMCPY_DEVICE_TO_DEVICE, stream),
+                         "D2D async", rank);
+        } else {
+            q4_acl_check(rt.aclrtMemcpy(dst, bytes, src, bytes, ACL_MEMCPY_DEVICE_TO_DEVICE),
+                         "D2D sync", rank);
+        }
+    }
+
+    void emit_batch_rollback(int32_t num_rb) {
+        if (num_rb <= 0) return;
+        rawops_q4_batch_rollback_desc_t bd{};
+        bd.struct_size = sizeof(bd);
+        bd.ssm_states = gdn_ssm_slab;
+        bd.save_ssm_states = save_gdn_ssm_slab;
+        bd.save_ssm_deltas = save_gdn_ssm_deltas_slab;
+        bd.conv_states = gdn_conv_slab;
+        bd.save_conv_states = save_gdn_conv_slab;
+        bd.idx_k_tails = idx_k_tails_slab;
+        bd.save_idx_k_tails = save_idx_k_tails_slab;
+        bd.ple_conv_state = ple_conv_state;
+        bd.save_ple_conv = save_ple_conv_state;
+        bd.ple_tok_hist = ple_tok_hist;
+        bd.save_ple_hist = save_ple_tok_hist;
+        bd.dst_slots_i32 = rb_dst_npu;
+        bd.src_slots_i32 = rb_src_npu;
+        bd.num_rb = num_rb;
+        bd.n_gdn_layers = num_gdn_layers;
+        bd.n_qsa_layers = num_qsa_layers;
+        bd.max_slots_state = max_seqs + 1;
+        bd.max_slots_save = save_max_slots;
+        bd.max_slots_save_ssm = save_max_slots_ssm;
+        bd.n_v = n_v_local;
+        bd.conv_dim = gdn_conv_dim;
+        bd.hc_hidden = cfg.hc_hidden();
+        bd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+        q4_op_check(ops.q4_batch_rollback_states(&bd, stream), "q4_batch_rollback_states");
+    }
+
+    void emit_mtp_lm_head_top1(
+        const void* hidden_in,
+        int32_t num_out,
+        void* dst_draft_i32,
+        void* dst_next_tok_i64)
+    {
+        emit_gemm_nz_nt(hidden_in, lm_head_nz, local_logits_buf, num_out, vocab_per_rank, cfg.hidden_size);
+
+        rawops_q4_tp_top2_desc_t td{};
+        td.struct_size = sizeof(td);
+        td.local_logits_bf16 = local_logits_buf;
+        td.peer_ptrs = peer_ptrs_dev;
+        td.epoch_buf = epoch_buf;
+        td.local_pack_buf = top2_pack_buf;
+        td.out_tokens_i32 = mtp.top2_out_npu;
+        td.out_logprobs_u32 = mtp.top2_lp_npu;
+        td.T = num_out;
+        td.vocab_per_rank = vocab_per_rank;
+        td.rank = rank;
+        td.world_size = world_size;
+        td.max_aiv = static_cast<int32_t>(info.aiv_cores);
+        q4_op_check(ops.q4_tp_top2_argmax(&td, stream), "q4_tp_top2_argmax(mtp)");
+
+        rawops_q4_extract_top1_desc_t ex{};
+        ex.struct_size = sizeof(ex);
+        ex.top2_i32 = mtp.top2_out_npu;
+        ex.dst_i32 = dst_draft_i32;
+        ex.dst_i64 = dst_next_tok_i64;
+        ex.num_seqs = num_out;
+        q4_op_check(ops.q4_extract_top1_i32_i64(&ex, stream), "q4_extract_top1_i32_i64(mtp)");
+    }
+
+    // 1-layer QSA + MoE MTP predictor forward.
+    // Outputs:
+    //   - sample_hidden [out_rows, H] in hc_mixed_buf (unless kv_cache_only)
+    //   - multi_hidden_out [out_rows, hc_hidden] in (out_hyper_buf ? out_hyper_buf : mtp.hyper_buf)
+    // Returns pointer to multi_hidden_out buffer.
+    void* emit_mtp_forward(
+        const void* tokens_in,
+        const void* positions_in,
+        const void* req_slots_in,
+        const void* slot_mapping_in,
+        const void* block_table_in,
+        const void* qsl_in,
+        const void* row_seq_ids_in,
+        const void* multi_hidden_in,
+        int32_t rows,
+        int32_t num_seqs,
+        bool is_decode,
+        bool is_longctx,
+        int32_t max_kv_len,
+        const void* output_row_indices = nullptr,
+        void* out_hyper_buf = nullptr,
+        bool kv_cache_only = false)
+    {
+        int32_t H = cfg.hidden_size;
+        int32_t hc_h = cfg.hc_hidden();
+        const LayerWeights& lyr = mtp.w.layer;
+
+        // 1. Input fusion: residual_linear_shared
+        {
+            rawops_q4_gather_rows_desc_t gd{};
+            gd.struct_size = sizeof(gd);
+            gd.src_bf16 = embed_w;
+            gd.indices_i64 = tokens_in;
+            gd.dst_bf16 = mtp.emb_buf;
+            gd.num_out = rows;
+            gd.D = H;
+            gd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+            q4_op_check(ops.q4_gather_rows_bf16(&gd, stream), "mtp embed gather");
+        }
+        {
+            rawops_q4_ungrouped_rmsnorm_desc_t nd{};
+            nd.struct_size = sizeof(nd);
+            nd.x = mtp.emb_buf;
+            nd.w = mtp.w.pre_fc_norm_emb_w;
+            nd.out = mtp.e_norm_buf;
+            nd.num_rows = rows;
+            nd.D = H;
+            nd.eps = cfg.rms_norm_eps;
+            nd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+            q4_op_check(ops.q4_ungrouped_rmsnorm(&nd, stream), "mtp pre_fc_norm_emb");
+        }
+        {
+            rawops_q4_ungrouped_rmsnorm_desc_t nd{};
+            nd.struct_size = sizeof(nd);
+            nd.x = multi_hidden_in;
+            nd.w = mtp.w.pre_fc_norm_hid_w;
+            nd.out = mtp.h_norm_buf;
+            nd.num_rows = rows;
+            nd.D = hc_h;
+            nd.eps = cfg.rms_norm_eps;
+            nd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+            q4_op_check(ops.q4_ungrouped_rmsnorm(&nd, stream), "mtp pre_fc_norm_hid");
+        }
+        emit_gemm_nz_nt(mtp.e_norm_buf, mtp.w.fc_emb_nz, mtp.fc_emb_buf, rows, H, H);
+        emit_gemm_nz_nt(mtp.h_norm_buf, mtp.w.fc_hid_nz, mtp.fc_hid_buf, rows * cfg.hc_count, H, H);
+        {
+            rawops_q4_mtp_fuse_streams_desc_t fd{};
+            fd.struct_size = sizeof(fd);
+            fd.fc_emb = mtp.fc_emb_buf;
+            fd.fc_hid = mtp.fc_hid_buf;
+            fd.out = mtp.hyper_buf;
+            fd.num_rows = rows;
+            fd.H = H;
+            fd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+            q4_op_check(ops.q4_mtp_fuse_streams(&fd, stream), "q4_mtp_fuse_streams");
+        }
+
+        // 2. Attn HC pre-mix
+        {
+            rawops_q4_grouped_rmsnorm_desc_t nd{};
+            nd.struct_size = sizeof(nd);
+            nd.x = mtp.hyper_buf;
+            nd.w = lyr.attn_hc.norm_w;
+            nd.out = mtp.hc_norm_buf;
+            nd.num_rows = rows;
+            nd.H = H;
+            nd.eps = cfg.rms_norm_eps;
+            nd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+            q4_op_check(ops.q4_grouped_rmsnorm(&nd, stream), "mtp attn_hc norm");
+        }
+        emit_hc_pre_mix(mtp.hc_norm_buf, lyr.attn_hc, rows);
+
+        // 3. QSA projection + prologue into MTP's own KV / indexer cache
+        const QsaWeights& qsa = lyr.qsa;
+        emit_gemm_nz_nt(hc_mixed_buf, qsa.w_qkv_idx_nz, qkv_proj_buf, rows, qkv_idx_dim_pad, H);
+        {
+            rawops_q4_qsa_prologue_desc_t qpd{};
+            qpd.struct_size = sizeof(qpd);
+            qpd.qkv_idx = qkv_proj_buf;
+            qpd.q_norm_w = qsa.q_norm_w;
+            qpd.k_norm_w = qsa.k_norm_w;
+            qpd.idx_q_norm_w = qsa.idx_q_norm_w;
+            qpd.idx_k_norm_w = qsa.idx_k_norm_w;
+            qpd.cos_sin_f32 = cos_sin_table;
+            qpd.positions_i32 = positions_in;
+            qpd.slot_mapping_i64 = slot_mapping_in;
+            qpd.qsl_i32 = qsl_in;
+            qpd.req_slots_i32 = req_slots_in;
+            qpd.q_out = q_buf;
+            qpd.gate_out = gate_buf;
+            qpd.idx_q_out = idx_q_buf;
+            qpd.k_cache = mtp.k_cache;
+            qpd.v_cache = mtp.v_cache;
+            qpd.idx_k_tails = mtp.idx_k_tails;
+            qpd.idx_k_comp_cache = mtp.idx_k_comp_cache;
+            qpd.num_rows = rows;
+            qpd.num_seqs = num_seqs;
+            qpd.n_q = n_q_local;
+            qpd.n_kv = n_kv_local;
+            qpd.kv_head_stride = (n_kv_local > 1)
+                ? (static_cast<int64_t>(num_kv_pages + 1) * page_block_tokens * cfg.head_dim)
+                : 0;
+            qpd.qkv_idx_dim = qkv_idx_dim_pad;
+            qpd.eps = cfg.rms_norm_eps;
+            qpd.is_decode = is_decode ? 1 : 0;
+            qpd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+            q4_op_check(ops.q4_qsa_prologue(&qpd, stream), "mtp q4_qsa_prologue");
+        }
+        if (kv_cache_only) {
+            return mtp.hyper_buf;
+        }
+
+        // 4. Optional post-prologue last-row pruning (rows -> num_seqs)
+        const bool pruned = (output_row_indices != nullptr && rows > num_seqs && num_seqs > 0 && num_seqs <= max_seqs);
+        int32_t out_rows = pruned ? num_seqs : rows;
+        const void* q_in = q_buf;
+        const void* g_in = gate_buf;
+        const void* iq_in = idx_q_buf;
+        const void* pos_active = positions_in;
+        const void* rseq_active = row_seq_ids_in;
+        void* hyper_active = mtp.hyper_buf;
+        const void* inj_active = hc_inj_buf;
+
+        if (pruned) {
+            auto gather_bf16 = [&](const void* src, void* dst, int32_t D, const char* tag) {
+                rawops_q4_gather_rows_desc_t gd{};
+                gd.struct_size = sizeof(gd);
+                gd.src_bf16 = src;
+                gd.indices_i64 = output_row_indices;
+                gd.dst_bf16 = dst;
+                gd.num_out = out_rows;
+                gd.D = D;
+                gd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                q4_op_check(ops.q4_gather_rows_bf16(&gd, stream), tag);
+            };
+            auto gather_i32 = [&](const void* src, void* dst, const char* tag) {
+                rawops_q4_gather_rows_i32_desc_t gd{};
+                gd.struct_size = sizeof(gd);
+                gd.src_i32 = src;
+                gd.indices_i64 = output_row_indices;
+                gd.dst_i32 = dst;
+                gd.num_out = out_rows;
+                q4_op_check(ops.q4_gather_rows_i32(&gd, stream), tag);
+            };
+            gather_bf16(q_buf, mtp.step0_q_buf, n_q_local * cfg.head_dim, "mtp prune q");
+            gather_bf16(gate_buf, mtp.step0_g_buf, n_q_local * cfg.head_dim, "mtp prune g");
+            if (is_longctx) {
+                gather_bf16(idx_q_buf, mtp.step0_iq_buf, cfg.indexer_n_heads * cfg.indexer_head_dim, "mtp prune iq");
+            }
+            gather_i32(positions_in, mtp.step0_pos_buf, "mtp prune pos");
+            gather_i32(row_seq_ids_in, mtp.step0_rseq_buf, "mtp prune rseq");
+            void* dst_h = out_hyper_buf ? out_hyper_buf : mtp.step0_hyper_buf;
+            gather_bf16(mtp.hyper_buf, dst_h, hc_h, "mtp prune hyper");
+            gather_bf16(hc_inj_buf, mtp.step0_inj_buf, cfg.hc_count, "mtp prune inj");
+
+            q_in = mtp.step0_q_buf;
+            g_in = mtp.step0_g_buf;
+            iq_in = mtp.step0_iq_buf;
+            pos_active = mtp.step0_pos_buf;
+            rseq_active = mtp.step0_rseq_buf;
+            hyper_active = dst_h;
+            inj_active = mtp.step0_inj_buf;
+        }
+
+        // 5. Sparse indexer (if long-context) + Paged GQA
+        const void* sparse_ptr = nullptr;
+        int32_t sparse_k = 0;
+        const bool eff_decode_attn = is_decode || pruned;
+        if (is_longctx && ops.q4_qsa_sparse_idx != nullptr) {
+            int32_t max_blks = std::clamp((max_kv_len + 3) / 4, topk_blocks, max_idx_blocks);
+            const bool use_cube_idx =
+                enable_idx_cube && ops.q4_qsa_sparse_idx_cube != nullptr &&
+                (!eff_decode_attn || (out_rows >= 8 && max_blks >= 4096) || out_rows >= 16);
+            for (int32_t r0 = 0; r0 < out_rows; r0 += LC_SCORE_CHUNK) {
+                int32_t cur = std::min(LC_SCORE_CHUNK, out_rows - r0);
+                if (use_cube_idx) {
+                    rawops_q4_qsa_sparse_idx_cube_desc_t sid{};
+                    sid.struct_size = sizeof(sid);
+                    sid.flags = !eff_decode_attn ? RAWOPS_Q4_IDX_CUBE_GROUP_Q : 0u;
+                    sid.idx_q = q4_cbyte_off(iq_in, static_cast<size_t>(r0) * cfg.indexer_n_heads * cfg.indexer_head_dim * 2);
+                    sid.idx_k_comp = mtp.idx_k_comp_cache;
+                    sid.block_table_i32 = block_table_in;
+                    sid.positions_i32 = q4_cbyte_off(pos_active, static_cast<size_t>(r0) * 4);
+                    sid.tok_to_seq_i32 = q4_cbyte_off(rseq_active, static_cast<size_t>(r0) * 4);
+                    sid.scores_f32 = idx_scores_buf;
+                    sid.sparse_blks_i32 = q4_byte_off(sparse_blks_buf, static_cast<size_t>(r0) * topk_blocks * 4);
+                    sid.ws = qsa_cube_ws;
+                    sid.ws_bytes = qsa_cube_ws_bytes;
+                    sid.num_rows = cur;
+                    sid.max_pages = max_pages_per_seq;
+                    sid.max_blks = max_blks;
+                    sid.topk_blks = topk_blocks;
+                    sid.max_aic = static_cast<int32_t>(info.aic_cores);
+                    sid.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                    q4_op_check(ops.q4_qsa_sparse_idx_cube(&sid, stream), "mtp q4_qsa_sparse_idx_cube");
+                } else {
+                    rawops_q4_qsa_sparse_idx_desc_t sid{};
+                    sid.struct_size = sizeof(sid);
+                    sid.idx_q = q4_cbyte_off(iq_in, static_cast<size_t>(r0) * cfg.indexer_n_heads * cfg.indexer_head_dim * 2);
+                    sid.idx_k_comp = mtp.idx_k_comp_cache;
+                    sid.block_table_i32 = block_table_in;
+                    sid.positions_i32 = q4_cbyte_off(pos_active, static_cast<size_t>(r0) * 4);
+                    sid.tok_to_seq_i32 = q4_cbyte_off(rseq_active, static_cast<size_t>(r0) * 4);
+                    sid.scores_f32 = idx_scores_buf;
+                    sid.sparse_blks_i32 = q4_byte_off(sparse_blks_buf, static_cast<size_t>(r0) * topk_blocks * 4);
+                    sid.num_rows = cur;
+                    sid.max_pages = max_pages_per_seq;
+                    sid.max_blks = max_blks;
+                    sid.topk_blks = topk_blocks;
+                    sid.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                    q4_op_check(ops.q4_qsa_sparse_idx(&sid, stream), "mtp q4_qsa_sparse_idx");
+                }
+            }
+            sparse_ptr = sparse_blks_buf;
+            sparse_k = topk_blocks;
+        }
+
+        const bool use_cube_qsa =
+            enable_qsa_cube && ops.q4_qsa_paged_gqa_cube != nullptr &&
+            (!eff_decode_attn || is_longctx || out_rows >= qsa_cube_min_batch);
+        if (use_cube_qsa) {
+            int32_t cube_splits = 1;
+            if (eff_decode_attn && out_rows <= 16) {
+                int32_t eff_kv = is_longctx ? (sparse_k * 4) : max_kv_len;
+                int32_t kv_blks = (eff_kv + 63) / 64;
+                if (kv_blks >= 4) {
+                    int32_t aic = static_cast<int32_t>(info.aic_cores);
+                    cube_splits = std::min(16, std::max(1, aic / out_rows));
+                    if (cube_splits > kv_blks) cube_splits = kv_blks;
+                    if (out_rows * cube_splits > 256) cube_splits = 256 / out_rows;
+                    if (cube_splits < 1) cube_splits = 1;
+                }
+            }
+            rawops_q4_qsa_gqa_cube_desc_t cqd{};
+            cqd.struct_size = sizeof(cqd);
+            cqd.flags = (!eff_decode_attn && !is_longctx && cube_splits == 1) ? RAWOPS_Q4_QSA_CUBE_GROUP_Q : 0u;
+            cqd.q = q_in;
+            cqd.gate = g_in;
+            cqd.k_cache = mtp.k_cache;
+            cqd.v_cache = mtp.v_cache;
+            cqd.block_table_i32 = block_table_in;
+            cqd.positions_i32 = pos_active;
+            cqd.tok_to_seq_i32 = rseq_active;
+            cqd.sparse_blks_i32 = sparse_ptr;
+            cqd.part_o_f32 = (cube_splits > 1) ? gqa_part_o : nullptr;
+            cqd.part_m_f32 = (cube_splits > 1) ? gqa_part_m : nullptr;
+            cqd.part_l_f32 = (cube_splits > 1) ? gqa_part_l : nullptr;
+            cqd.out_bf16 = attn_out_buf;
+            cqd.ws = qsa_cube_ws;
+            cqd.ws_bytes = qsa_cube_ws_bytes;
+            cqd.num_rows = out_rows;
+            cqd.Hq = n_q_local;
+            cqd.max_pages = max_pages_per_seq;
+            cqd.max_sparse_blks = sparse_k;
+            cqd.num_splits = cube_splits;
+            cqd.sm_scale = sm_scale;
+            cqd.max_aic = static_cast<int32_t>(info.aic_cores);
+            cqd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+            q4_op_check(ops.q4_qsa_paged_gqa_cube(&cqd, stream), "mtp q4_qsa_paged_gqa_cube");
+        } else {
+            int32_t qsa_splits = choose_qsa_splits(out_rows, eff_decode_attn, is_longctx, max_kv_len);
+            rawops_q4_qsa_gqa_desc_t gqd{};
+            gqd.struct_size = sizeof(gqd);
+            gqd.q = q_in;
+            gqd.gate = g_in;
+            gqd.k_cache = mtp.k_cache;
+            gqd.v_cache = mtp.v_cache;
+            gqd.block_table_i32 = block_table_in;
+            gqd.positions_i32 = pos_active;
+            gqd.tok_to_seq_i32 = rseq_active;
+            gqd.sparse_blks_i32 = sparse_ptr;
+            gqd.part_o_f32 = (qsa_splits > 1) ? gqa_part_o : nullptr;
+            gqd.part_m_f32 = (qsa_splits > 1) ? gqa_part_m : nullptr;
+            gqd.part_l_f32 = (qsa_splits > 1) ? gqa_part_l : nullptr;
+            gqd.out_bf16 = attn_out_buf;
+            gqd.num_rows = out_rows;
+            gqd.Hq = n_q_local;
+            gqd.max_pages = max_pages_per_seq;
+            gqd.max_sparse_blks = sparse_k;
+            gqd.num_splits = qsa_splits;
+            gqd.sm_scale = sm_scale;
+            gqd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+            q4_op_check(ops.q4_qsa_paged_gqa(&gqd, stream), "mtp q4_qsa_paged_gqa");
+        }
+
+        // 6. w_o + P2P AR + Attn HC combine + MLP HC norm
+        emit_gemm_nz_nt(attn_out_buf, qsa.w_o_nz, attn_partial_buf, out_rows, H, q_out_local_dim);
+        emit_p2p_ar_hc_rmsnorm(attn_partial_buf, hyper_active, inj_active,
+                               lyr.mlp_hc.norm_w, mtp.hc_norm_buf, out_rows, true);
+
+        // 7. MoE sublayer
+        emit_hc_pre_mix(mtp.hc_norm_buf, lyr.mlp_hc, out_rows);
+        const MoeWeights& moe = lyr.moe;
+        emit_gemm_nz_nt(hc_mixed_buf, moe.w_router_shared_nz, moe_rs_buf, out_rows, moe_rs_dim_pad, H);
+        {
+            rawops_q4_router_desc_t rd{};
+            rd.struct_size = sizeof(rd);
+            rd.router_shared = moe_rs_buf;
+            rd.topk_w_f32 = moe_topk_w;
+            rd.topk_ids_i32 = moe_topk_ids;
+            rd.shared_gate_f32 = moe_shared_gate;
+            rd.shared_act_bf16 = moe_shared_act;
+            rd.num_rows = out_rows;
+            rd.num_experts = cfg.num_experts;
+            rd.top_k = cfg.num_experts_per_tok;
+            rd.sh_inter = sh_inter_local;
+            rd.row_stride = moe_rs_dim_pad;
+            rd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+            q4_op_check(ops.q4_router_topk_shared(&rd, stream), "mtp q4_router_topk_shared");
+        }
+        emit_gemm_nz_nt(moe_shared_act, moe.w_shared_down_nz, attn_partial_buf, out_rows, H, sh_inter_local);
+        for (int32_t r0 = 0; r0 < out_rows; r0 += MOE_CHUNK) {
+            int32_t cur = std::min(MOE_CHUNK, out_rows - r0);
+            rawops_moe_w8a8_desc_t md{};
+            md.struct_size = sizeof(md);
+            md.flags = RAWOPS_MOE_HAS_SHARED;
+            md.x = q4_cbyte_off(hc_mixed_buf, static_cast<size_t>(r0) * H * 2);
+            md.topk_ids = q4_cbyte_off(moe_topk_ids, static_cast<size_t>(r0) * cfg.num_experts_per_tok * 4);
+            md.topk_w = q4_cbyte_off(moe_topk_w, static_cast<size_t>(r0) * cfg.num_experts_per_tok * 4);
+            md.shared_partial = q4_cbyte_off(attn_partial_buf, static_cast<size_t>(r0) * H * 2);
+            md.shared_gate = q4_cbyte_off(moe_shared_gate, static_cast<size_t>(r0) * 2);
+            md.w13_nz = moe.w13_nz;
+            md.w13_sc = moe.w13_sc;
+            md.w2_nz = moe.w2_nz;
+            md.w2_sc = moe.w2_sc;
+            md.num_act = moe_num_act;
+            md.slot_eid = moe_slot_eid;
+            md.slot_cnt = moe_slot_cnt;
+            md.slot_xsc = moe_slot_xsc;
+            md.tok_map = moe_tok_map;
+            md.a13_zz = moe_a13_zz;
+            md.c13_i32 = moe_c13_i32;
+            md.a2_zz = moe_a2_zz;
+            md.a2_sc = moe_a2_sc;
+            md.c2_i32 = moe_c2_i32;
+            md.out = q4_byte_off(moe_partial_buf, static_cast<size_t>(r0) * H * 2);
+            md.T = cur;
+            md.H = H;
+            md.I = cfg.moe_intermediate_size;
+            md.e_lo = e_lo;
+            md.E_loc = e_per_rank;
+            md.top_k = cfg.num_experts_per_tok;
+            md.max_slots = MOE_MAX_SLOTS;
+            md.max_aic = static_cast<int32_t>(info.aic_cores);
+            q4_op_check(ops.moe_w8a8(&md, stream), "mtp moe_w8a8");
+        }
+
+        // 8. P2P AR + MLP HC combine + final HC norm -> sample_hidden in hc_mixed_buf
+        emit_p2p_ar_hc_rmsnorm(moe_partial_buf, hyper_active, hc_inj_buf,
+                               mtp.w.final_hc.norm_w, mtp.hc_norm_buf, out_rows, true);
+        emit_hc_pre_mix(mtp.hc_norm_buf, mtp.w.final_hc, out_rows);
+        return hyper_active;
+    }
+
+    static uint64_t spec_graph_key(int32_t tier, int32_t k, int32_t b) {
+        return (static_cast<uint64_t>(tier) << 24) |
+               (static_cast<uint64_t>(k) << 16) |
+               static_cast<uint64_t>(b);
+    }
+
+    int32_t resolve_effective_mtp_k(int32_t n_active) const {
+        if (num_spec_tokens <= 0) return 0;
+        if (high_batch_spec_tokens > 0 && spec_high_batch_threshold > 0 &&
+            n_active >= spec_high_batch_threshold) {
+            return high_batch_spec_tokens;
+        }
+        return num_spec_tokens;
+    }
+
+    void emit_mtp_full_graph_body(int32_t b, int32_t k, bool is_longctx, int32_t max_kv) {
+        int32_t rows = b * (k + 1);
+        int32_t hc_h = cfg.hc_hidden();
+        // Step 0: gather target multi_hidden -> varlen MTP -> pruned last-row hidden + draft[0]
+        {
+            rawops_q4_gather_rows_desc_t gd{};
+            gd.struct_size = sizeof(gd);
+            gd.src_bf16 = hyper_buf;
+            gd.indices_i64 = mtp.accept_src_rows_npu;
+            gd.dst_bf16 = mtp.accept_h_buf;
+            gd.num_out = rows;
+            gd.D = hc_h;
+            gd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+            q4_op_check(ops.q4_gather_rows_bf16(&gd, stream), "mtp full gather target_h");
+        }
+        void* carry_h = emit_mtp_forward(
+            mtp.tokens_npu, mtp.positions_npu, mtp.req_slots_npu,
+            mtp.slot_mapping_npu, mtp.block_table_npu, mtp.qsl_npu,
+            mtp.row_seq_ids_npu, mtp.accept_h_buf,
+            rows, b, false, is_longctx, max_kv,
+            mtp.batch_last_rows_npu, mtp.step_multi_h_buf, false);
+        emit_mtp_lm_head_top1(
+            hc_mixed_buf, b,
+            mtp.draft_out_tokens_npu,
+            (k > 1) ? mtp.step_tok_i64_buf : nullptr);
+
+        if (k > 1) {
+            // Save MTP idx_k_tails before speculative tail steps 1..k-1
+            {
+                rawops_q4_mtp_idx_k_tail_copy_desc_t tc{};
+                tc.struct_size = sizeof(tc);
+                tc.tails_bf16 = mtp.idx_k_tails;
+                tc.saved_bf16 = mtp.saved_idx_k_tail_buf;
+                tc.req_slots_i32 = mtp.tail_req_slots_npu;
+                tc.num_seqs = b;
+                tc.restore_mode = 0;
+                tc.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                q4_op_check(ops.q4_mtp_idx_k_tail_copy(&tc, stream), "mtp tail save");
+            }
+            for (int32_t step_i = 1; step_i < k; ++step_i) {
+                const void* t_pos = q4_cbyte_off(mtp.tail_positions_npu, static_cast<size_t>(step_i - 1) * max_seqs * 4);
+                const void* t_sm  = q4_cbyte_off(mtp.tail_slot_mapping_npu, static_cast<size_t>(step_i - 1) * max_seqs * 8);
+                // Zero-copy carry: step_i=1 reads step_multi_h_buf -> writes mtp.hyper_buf;
+                // step_i>=2 reads mtp.hyper_buf (into h_norm_buf) -> writes mtp.hyper_buf!
+                carry_h = emit_mtp_forward(
+                    mtp.step_tok_i64_buf, t_pos, mtp.tail_req_slots_npu,
+                    t_sm, mtp.block_table_npu, decode_qsl_npu,
+                    decode_tok_to_seq_npu, carry_h,
+                    b, b, true, is_longctx, max_kv,
+                    nullptr, nullptr, false);
+                emit_mtp_lm_head_top1(
+                    hc_mixed_buf, b,
+                    q4_byte_off(mtp.draft_out_tokens_npu, static_cast<size_t>(step_i) * max_seqs * 4),
+                    (step_i + 1 < k) ? mtp.step_tok_i64_buf : nullptr);
+            }
+            // Restore MTP idx_k_tails so speculative drafts never corrupt Block-4 K!
+            {
+                rawops_q4_mtp_idx_k_tail_copy_desc_t tc{};
+                tc.struct_size = sizeof(tc);
+                tc.tails_bf16 = mtp.idx_k_tails;
+                tc.saved_bf16 = mtp.saved_idx_k_tail_buf;
+                tc.req_slots_i32 = mtp.tail_req_slots_npu;
+                tc.num_seqs = b;
+                tc.restore_mode = 1;
+                tc.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                q4_op_check(ops.q4_mtp_idx_k_tail_copy(&tc, stream), "mtp tail restore");
+            }
+        }
+    }
+
+    void capture_mtp_graphs() {
+        std::vector<int32_t> ks;
+        ks.push_back(num_spec_tokens);
+        if (high_batch_spec_tokens > 0 && high_batch_spec_tokens != num_spec_tokens) {
+            ks.push_back(high_batch_spec_tokens);
+        }
+        static const int32_t kVerifyBuckets[] = {1, 2, 4, 8, 16, 32};
+        static const int32_t kLcVerifyBuckets[] = {1, 4, 8, 16, 32};
+        int32_t max_b = std::min(max_seqs, mtp_max_batch_size);
+
+        auto stage_dummy_verify = [&](int32_t b, int32_t k, int32_t pos_val) {
+            int32_t width = k + 1;
+            int32_t rows = b * width;
+            std::fill_n(h_tokens, rows, 0);
+            std::fill_n(h_positions, rows, pos_val);
+            std::fill_n(h_req_slots, b, dummy_slot);
+            std::fill_n(h_slot_mapping, rows, -1);
+            for (int32_t s = 0; s <= b; ++s) h_qsl[s] = s * width;
+            for (int32_t r = 0; r < rows; ++r) h_tok_to_seq[r] = r / width;
+            std::fill_n(h_block_table, static_cast<size_t>(b) * max_pages_per_seq, dummy_kv_page);
+
+            h2d_async(token_ids_npu, h_tokens, static_cast<size_t>(rows) * 8);
+            h2d_async(positions_npu, h_positions, static_cast<size_t>(rows) * 4);
+            h2d_async(req_slots_npu, h_req_slots, static_cast<size_t>(b) * 4);
+            h2d_async(slot_mapping_npu, h_slot_mapping, static_cast<size_t>(rows) * 8);
+            h2d_async(qsl_npu, h_qsl, static_cast<size_t>(b + 1) * 4);
+            h2d_async(tok_to_seq_npu, h_tok_to_seq, static_cast<size_t>(rows) * 4);
+            h2d_async(block_table_npu, h_block_table, static_cast<size_t>(b) * max_pages_per_seq * 4);
+            q4_acl_check(rt.aclrtSynchronizeStream(stream), "cap verify stage sync", rank);
+        };
+
+        auto stage_dummy_mtp = [&](int32_t b, int32_t k, int32_t pos_val) {
+            int32_t width = k + 1;
+            int32_t rows = b * width;
+            std::fill_n(mtp.h_tokens, rows, 0);
+            std::fill_n(mtp.h_positions, rows, pos_val);
+            std::fill_n(mtp.h_req_slots, b, dummy_slot);
+            std::fill_n(mtp.h_slot_mapping, rows, -1);
+            for (int32_t s = 0; s <= b; ++s) mtp.h_qsl[s] = s * width;
+            for (int32_t r = 0; r < rows; ++r) {
+                mtp.h_row_seq_ids[r] = r / width;
+                mtp.h_accept_src_rows[r] = 0;
+            }
+            for (int32_t s = 0; s < b; ++s) {
+                mtp.h_batch_last_rows[s] = static_cast<int64_t>((s + 1) * width - 1);
+                mtp.h_tail_req_slots[s] = dummy_slot;
+            }
+            std::fill_n(mtp.h_block_table, static_cast<size_t>(b) * max_pages_per_seq, dummy_kv_page);
+            int32_t tail_rows = std::max(1, k - 1);
+            for (int32_t si = 0; si < tail_rows; ++si) {
+                std::fill_n(mtp.h_tail_positions + static_cast<size_t>(si) * max_seqs, b, pos_val + si + 1);
+                std::fill_n(mtp.h_tail_slot_mapping + static_cast<size_t>(si) * max_seqs, b, -1);
+            }
+
+            h2d_async(mtp.tokens_npu, mtp.h_tokens, static_cast<size_t>(rows) * 8);
+            h2d_async(mtp.positions_npu, mtp.h_positions, static_cast<size_t>(rows) * 4);
+            h2d_async(mtp.req_slots_npu, mtp.h_req_slots, static_cast<size_t>(b) * 4);
+            h2d_async(mtp.slot_mapping_npu, mtp.h_slot_mapping, static_cast<size_t>(rows) * 8);
+            h2d_async(mtp.qsl_npu, mtp.h_qsl, static_cast<size_t>(b + 1) * 4);
+            h2d_async(mtp.row_seq_ids_npu, mtp.h_row_seq_ids, static_cast<size_t>(rows) * 4);
+            h2d_async(mtp.accept_src_rows_npu, mtp.h_accept_src_rows, static_cast<size_t>(rows) * 8);
+            h2d_async(mtp.batch_last_rows_npu, mtp.h_batch_last_rows, static_cast<size_t>(b) * 8);
+            h2d_async(mtp.tail_req_slots_npu, mtp.h_tail_req_slots, static_cast<size_t>(b) * 4);
+            h2d_async(mtp.block_table_npu, mtp.h_block_table, static_cast<size_t>(b) * max_pages_per_seq * 4);
+            if (k > 1) {
+                h2d_async(mtp.tail_positions_npu, mtp.h_tail_positions, static_cast<size_t>(tail_rows) * max_seqs * 4);
+                h2d_async(mtp.tail_slot_mapping_npu, mtp.h_tail_slot_mapping, static_cast<size_t>(tail_rows) * max_seqs * 8);
+            }
+            q4_acl_check(rt.aclrtSynchronizeStream(stream), "cap mtp stage sync", rank);
+        };
+
+        for (int32_t k : ks) {
+            int32_t width = k + 1;
+            // 1. Short-context dense Verify & MTP-K Full ACLGraphs
+            for (int32_t b : kVerifyBuckets) {
+                int32_t rows = b * width;
+                if (b > max_b || rows > max_step_tokens || rows > max_sample_rows || rows > 1024) continue;
+                stage_dummy_verify(b, k, 1);
+                std::string tag = "v_k" + std::to_string(k) + "_b" + std::to_string(b);
+                shm_barrier("cap_w_" + tag);
+                emit_forward_backbone(rows, b, false, false, 2048, true);
+                emit_lm_head_and_top2(hc_mixed_buf, rows);
+                q4_acl_check(rt.aclrtSynchronizeStream(stream), "cap verify warmup", rank);
+
+                aclmdlRI vg = nullptr;
+                q4_acl_check(rt.aclmdlRICaptureBegin(stream, ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL), "cap verify begin", rank);
+                emit_forward_backbone(rows, b, false, false, 2048, true);
+                emit_lm_head_and_top2(hc_mixed_buf, rows);
+                q4_acl_check(rt.aclmdlRICaptureEnd(stream, &vg), "cap verify end", rank);
+
+                shm_barrier("cap_r_" + tag);
+                q4_acl_check(rt.aclmdlRIExecuteAsync(vg, stream), "cap verify replay", rank);
+                q4_acl_check(rt.aclrtSynchronizeStream(stream), "cap verify replay sync", rank);
+                verify_graphs[spec_graph_key(0, k, b)] = vg;
+
+                // MTP-K Full Graph for (0, k, b)
+                stage_dummy_mtp(b, k, 1);
+                std::string mtag = "m_k" + std::to_string(k) + "_b" + std::to_string(b);
+                shm_barrier("cap_w_" + mtag);
+                emit_mtp_full_graph_body(b, k, false, 2048);
+                q4_acl_check(rt.aclrtSynchronizeStream(stream), "cap mtp warmup", rank);
+
+                aclmdlRI mg = nullptr;
+                q4_acl_check(rt.aclmdlRICaptureBegin(stream, ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL), "cap mtp begin", rank);
+                emit_mtp_full_graph_body(b, k, false, 2048);
+                q4_acl_check(rt.aclmdlRICaptureEnd(stream, &mg), "cap mtp end", rank);
+
+                shm_barrier("cap_r_" + mtag);
+                q4_acl_check(rt.aclmdlRIExecuteAsync(mg, stream), "cap mtp replay", rank);
+                q4_acl_check(rt.aclrtSynchronizeStream(stream), "cap mtp replay sync", rank);
+                mtp.full_graphs[spec_graph_key(0, k, b)] = mg;
+            }
+
+            // 2. Long-context Block-4 sparse Verify & MTP-K Full ACLGraphs
+            for (int32_t tier : longctx_tiers) {
+                for (int32_t b : kLcVerifyBuckets) {
+                    int32_t rows = b * width;
+                    if (b > max_b || rows > max_step_tokens || rows > max_sample_rows || rows > 1024) continue;
+                    int32_t pos_lc = cfg.indexer_budget + 8;
+                    stage_dummy_verify(b, k, pos_lc);
+                    std::string tag = "lcv_t" + std::to_string(tier) + "_k" + std::to_string(k) + "_b" + std::to_string(b);
+                    shm_barrier("cap_w_" + tag);
+                    emit_forward_backbone(rows, b, false, true, tier, true);
+                    emit_lm_head_and_top2(hc_mixed_buf, rows);
+                    q4_acl_check(rt.aclrtSynchronizeStream(stream), "cap lc verify warmup", rank);
+
+                    aclmdlRI vg = nullptr;
+                    q4_acl_check(rt.aclmdlRICaptureBegin(stream, ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL), "cap lc verify begin", rank);
+                    emit_forward_backbone(rows, b, false, true, tier, true);
+                    emit_lm_head_and_top2(hc_mixed_buf, rows);
+                    q4_acl_check(rt.aclmdlRICaptureEnd(stream, &vg), "cap lc verify end", rank);
+
+                    shm_barrier("cap_r_" + tag);
+                    q4_acl_check(rt.aclmdlRIExecuteAsync(vg, stream), "cap lc verify replay", rank);
+                    q4_acl_check(rt.aclrtSynchronizeStream(stream), "cap lc verify replay sync", rank);
+                    verify_graphs[spec_graph_key(tier, k, b)] = vg;
+
+                    stage_dummy_mtp(b, k, pos_lc);
+                    std::string mtag = "lcm_t" + std::to_string(tier) + "_k" + std::to_string(k) + "_b" + std::to_string(b);
+                    shm_barrier("cap_w_" + mtag);
+                    emit_mtp_full_graph_body(b, k, true, tier);
+                    q4_acl_check(rt.aclrtSynchronizeStream(stream), "cap lc mtp warmup", rank);
+
+                    aclmdlRI mg = nullptr;
+                    q4_acl_check(rt.aclmdlRICaptureBegin(stream, ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL), "cap lc mtp begin", rank);
+                    emit_mtp_full_graph_body(b, k, true, tier);
+                    q4_acl_check(rt.aclmdlRICaptureEnd(stream, &mg), "cap lc mtp end", rank);
+
+                    shm_barrier("cap_r_" + mtag);
+                    q4_acl_check(rt.aclmdlRIExecuteAsync(mg, stream), "cap lc mtp replay", rank);
+                    q4_acl_check(rt.aclrtSynchronizeStream(stream), "cap lc mtp replay sync", rank);
+                    mtp.full_graphs[spec_graph_key(tier, k, b)] = mg;
+                }
+            }
+        }
+        shm_barrier("cap_mtp_done");
+        zero_dummy_states();
+    }
+
+    aclmdlRI select_verify_graph(int32_t num_seqs, int32_t max_q_len, bool is_longctx, int32_t max_kv_len,
+                                 int32_t& out_k, int32_t& out_bucket) const
+    {
+        int32_t tier = 0;
+        if (is_longctx) {
+            for (int32_t t : longctx_tiers) {
+                if (t >= max_kv_len) { tier = t; break; }
+            }
+            if (tier == 0) return nullptr;
+        }
+        // Try smaller K (high-batch) first if max_q_len fits, else primary num_spec_tokens
+        int32_t cand_ks[2] = {0, 0};
+        int32_t n_ks = 0;
+        if (high_batch_spec_tokens > 0 && max_q_len <= high_batch_spec_tokens + 1) {
+            cand_ks[n_ks++] = high_batch_spec_tokens;
+        }
+        if (max_q_len <= num_spec_tokens + 1 &&
+            (n_ks == 0 || cand_ks[0] != num_spec_tokens)) {
+            cand_ks[n_ks++] = num_spec_tokens;
+        }
+        static const int32_t kBuckets[] = {1, 2, 4, 8, 16, 32};
+        for (int32_t ki = 0; ki < n_ks; ++ki) {
+            int32_t k = cand_ks[ki];
+            for (int32_t b : kBuckets) {
+                if (b < num_seqs) continue;
+                auto it = verify_graphs.find(spec_graph_key(tier, k, b));
+                if (it != verify_graphs.end()) {
+                    out_k = k;
+                    out_bucket = b;
+                    return it->second;
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    aclmdlRI select_mtp_full_graph(int32_t num_seqs, int32_t k, bool is_longctx, int32_t lc_tier,
+                                   int32_t& out_bucket) const
+    {
+        int32_t tier = is_longctx ? lc_tier : 0;
+        static const int32_t kBuckets[] = {1, 2, 4, 8, 16, 32};
+        for (int32_t b : kBuckets) {
+            if (b < num_seqs) continue;
+            auto it = mtp.full_graphs.find(spec_graph_key(tier, k, b));
+            if (it != mtp.full_graphs.end()) {
+                out_bucket = b;
+                return it->second;
+            }
+        }
+        return nullptr;
+    }
+
+    bool classify_fused_mtp_regime(
+        int32_t min_pos, int32_t min_last_pos, int32_t max_last_pos_ub,
+        int32_t k_draft, bool& out_is_lc, int32_t& out_tier) const
+    {
+        if (k_draft <= 0 || k_draft > 3 || min_pos < 0 || max_last_pos_ub < min_last_pos ||
+            max_last_pos_ub + k_draft >= max_model_len) {
+            return false;
+        }
+        if (disable_sparse_indexer || !ops.q4_qsa_sparse_idx) {
+            out_is_lc = false;
+            out_tier = 0;
+            return true;
+        }
+        int32_t thr = cfg.indexer_budget + 3;
+        bool min_lc = (min_last_pos + k_draft) > thr;
+        bool max_lc = (max_last_pos_ub + k_draft) > thr;
+        if (min_lc != max_lc) return false;
+        if (!max_lc) {
+            out_is_lc = false;
+            out_tier = 0;
+            return true;
+        }
+        int32_t t_min = 0, t_max = 0;
+        for (int32_t t : longctx_tiers) {
+            if (t_min == 0 && min_last_pos + k_draft + 1 <= t) t_min = t;
+            if (t_max == 0 && max_last_pos_ub + k_draft + 1 <= t) t_max = t;
+        }
+        if (t_min <= 0 || t_min != t_max) return false;
+        out_is_lc = true;
+        out_tier = t_max;
+        return true;
+    }
+
+    struct VerifiedSeq {
+        int32_t batch_index = 0;
+        int32_t req_slot = 0;
+        std::vector<int32_t> rows;
+        std::vector<int32_t> accepted_tokens;
+        std::vector<uint32_t> accepted_logprobs;
+        int32_t runner_up_token = -1;
+        uint32_t runner_up_lp = 0u;
+    };
+
+    // Eager / post-prefill / chunked-prefill / fallback MTP drafter.
+    // Populates `out_drafts[req_slot]` with up to K draft token IDs (rank 0 populates host map;
+    // all ranks execute identical NPU kernels to keep TP/EP & MTP KV caches 100% synchronized!).
+    void run_mtp_draft_eager(
+        const std::vector<VerifiedSeq>& verified,
+        const int32_t* tok_p,
+        const int32_t* pos_p,
+        const int32_t* slot_p,
+        const int32_t* qsl_p,
+        const int32_t* pt_p,
+        int32_t num_seqs,
+        bool is_decode_step,
+        std::unordered_map<int32_t, std::vector<int32_t>>& out_drafts)
+    {
+        out_drafts.clear();
+        if (num_spec_tokens <= 0 || !mtp.w.present || num_seqs <= 0) return;
+
+        std::unordered_map<int32_t, const VerifiedSeq*> by_seq;
+        by_seq.reserve(verified.size() * 2 + 1);
+        for (const auto& vs : verified) by_seq[vs.batch_index] = &vs;
+
+        // 1. Update bypassed slots (matching _qwen4_common.update_qwen4_mtp_bypass_slots)
+        std::vector<int32_t> step_slots;
+        step_slots.reserve(static_cast<size_t>(num_seqs));
+        for (int32_t s = 0; s < num_seqs; ++s) {
+            int32_t beg = is_decode_step ? s : qsl_p[s];
+            int32_t end = is_decode_step ? (s + 1) : qsl_p[s + 1];
+            if (end <= beg) continue;
+            int32_t sl = slot_p[beg];
+            step_slots.push_back(sl);
+            if (pos_p[beg] == 0) {
+                mtp.bypassed_slots.erase(sl);
+                if (sl >= 0 && sl < max_seqs) mtp.pending_tail_pos[sl] = -1;
+            }
+        }
+        std::unordered_set<int32_t> step_bypassed;
+        if (static_cast<int32_t>(step_slots.size()) > mtp_max_batch_size) {
+            for (int32_t sl : step_slots) {
+                mtp.bypassed_slots.insert(sl);
+                step_bypassed.insert(sl);
+                if (sl >= 0 && sl < max_seqs) mtp.pending_tail_pos[sl] = -1;
+            }
+            return;
+        }
+        for (int32_t sl : step_slots) {
+            if (mtp.bypassed_slots.count(sl)) {
+                step_bypassed.insert(sl);
+                if (sl >= 0 && sl < max_seqs) mtp.pending_tail_pos[sl] = -1;
+            }
+        }
+        if (step_bypassed.size() == step_slots.size()) return;
+
+        int32_t hc_h = cfg.hc_hidden();
+        auto run_kv_only_seq = [&](const int64_t* toks, const int32_t* poss, int32_t n_rows,
+                                   int32_t req_slot, const int32_t* pt_row, const void* mh_dev) {
+            if (n_rows <= 0) return;
+            std::memcpy(mtp.h_tokens, toks, static_cast<size_t>(n_rows) * 8);
+            std::memcpy(mtp.h_positions, poss, static_cast<size_t>(n_rows) * 4);
+            mtp.h_req_slots[0] = req_slot;
+            mtp.h_qsl[0] = 0;
+            mtp.h_qsl[1] = n_rows;
+            for (int32_t r = 0; r < n_rows; ++r) {
+                mtp.h_row_seq_ids[r] = 0;
+                int32_t p = poss[r];
+                int32_t pc = std::clamp(p / page_block_tokens, 0, max_pages_per_seq - 1);
+                mtp.h_slot_mapping[r] = static_cast<int64_t>(pt_row[pc]) * page_block_tokens + (p % page_block_tokens);
+            }
+            h2d_async(mtp.tokens_npu, mtp.h_tokens, static_cast<size_t>(n_rows) * 8);
+            h2d_async(mtp.positions_npu, mtp.h_positions, static_cast<size_t>(n_rows) * 4);
+            h2d_async(mtp.req_slots_npu, mtp.h_req_slots, 4);
+            h2d_async(mtp.slot_mapping_npu, mtp.h_slot_mapping, static_cast<size_t>(n_rows) * 8);
+            h2d_async(mtp.qsl_npu, mtp.h_qsl, 8);
+            h2d_async(mtp.row_seq_ids_npu, mtp.h_row_seq_ids, static_cast<size_t>(n_rows) * 4);
+            int32_t mkv = poss[n_rows - 1] + 1;
+            emit_mtp_forward(
+                mtp.tokens_npu, mtp.positions_npu, mtp.req_slots_npu,
+                mtp.slot_mapping_npu, mtp.block_table_npu, mtp.qsl_npu,
+                mtp.row_seq_ids_npu, mh_dev,
+                n_rows, 1, (n_rows == 1), false, mkv,
+                nullptr, nullptr, true);
+            // Drain stream before returning so subsequent chunk/active staging never overwrites
+            // shared mtp.h_* pinned buffers or mtp.*_npu staging while async DMA/kernels are in flight!
+            q4_acl_check(rt.aclrtSynchronizeStream(stream), "mtp kv_only sync", rank);
+        };
+
+        struct ActiveItem {
+            int32_t req_slot = 0;
+            std::vector<int64_t> tokens;
+            std::vector<int32_t> positions;
+            std::vector<int64_t> src_rows;
+            const int32_t* pt_row = nullptr;
+        };
+        std::vector<ActiveItem> active_items;
+        active_items.reserve(static_cast<size_t>(num_seqs));
+
+        // 2. Process intermediate chunked prefills & build active Step-0 items
+        for (int32_t s = 0; s < num_seqs; ++s) {
+            int32_t beg = is_decode_step ? s : qsl_p[s];
+            int32_t end = is_decode_step ? (s + 1) : qsl_p[s + 1];
+            if (end <= beg) continue;
+            int32_t req_slot = slot_p[beg];
+            if (step_bypassed.count(req_slot)) continue;
+            const int32_t* pt_row = pt_p + static_cast<size_t>(req_slot) * max_pages_per_seq;
+            int32_t start_pos = pos_p[beg];
+
+            auto vit = by_seq.find(s);
+            const VerifiedSeq* vseq = (vit != by_seq.end()) ? vit->second : nullptr;
+            bool is_cont_pf = (start_pos > 0) && (vseq == nullptr || vseq->rows.size() == 1);
+
+            // Flush previous chunk's pending tail token (1 row, kv_cache_only)
+            int32_t prev_pos = (req_slot >= 0 && req_slot < max_seqs) ? mtp.pending_tail_pos[req_slot] : -1;
+            if (req_slot >= 0 && req_slot < max_seqs) mtp.pending_tail_pos[req_slot] = -1;
+            if (prev_pos >= 0 && is_cont_pf && (prev_pos + 1 == start_pos) && prev_pos < max_model_len) {
+                int64_t t1 = static_cast<int64_t>(tok_p[beg]);
+                const void* ph = q4_cbyte_off(mtp.pending_tail_h_pool, static_cast<size_t>(req_slot) * hc_h * 2);
+                run_kv_only_seq(&t1, &prev_pos, 1, req_slot, pt_row, ph);
+            }
+
+            if (vseq == nullptr) {
+                // Intermediate chunked prefill: scatter [beg..end-2] with tokens [beg+1..end-1]
+                int32_t n_mid = (end - beg) - 1;
+                if (n_mid > 0) {
+                    std::vector<int64_t> mid_toks(static_cast<size_t>(n_mid));
+                    std::vector<int32_t> mid_poss(static_cast<size_t>(n_mid));
+                    for (int32_t j = 0; j < n_mid; ++j) {
+                        mid_toks[j] = static_cast<int64_t>(tok_p[beg + 1 + j]);
+                        mid_poss[j] = pos_p[beg + j];
+                    }
+                    const void* mh = q4_cbyte_off(hyper_buf, static_cast<size_t>(beg) * hc_h * 2);
+                    run_kv_only_seq(mid_toks.data(), mid_poss.data(), n_mid, req_slot, pt_row, mh);
+                }
+                if (req_slot >= 0 && req_slot < max_seqs) {
+                    mtp.pending_tail_pos[req_slot] = pos_p[end - 1];
+                    d2d_async(
+                        q4_byte_off(mtp.pending_tail_h_pool, static_cast<size_t>(req_slot) * hc_h * 2),
+                        q4_cbyte_off(hyper_buf, static_cast<size_t>(end - 1) * hc_h * 2),
+                        static_cast<size_t>(hc_h) * 2);
+                }
+                continue;
+            }
+
+            ActiveItem item;
+            item.req_slot = req_slot;
+            item.pt_row = pt_row;
+            if (vseq->rows.size() == 1 && (end - beg) > 1) {
+                // Prefill final chunk: tokens = [tok[beg+1..end-1], acc[0]], positions = pos[beg..end-1]
+                int32_t len = end - beg;
+                item.tokens.reserve(static_cast<size_t>(len));
+                item.positions.reserve(static_cast<size_t>(len));
+                item.src_rows.reserve(static_cast<size_t>(len));
+                for (int32_t j = 0; j < len; ++j) {
+                    int32_t p = pos_p[beg + j];
+                    if (p < 0 || p >= max_model_len) continue;
+                    int64_t tk = (j + 1 < len) ? static_cast<int64_t>(tok_p[beg + 1 + j])
+                                               : static_cast<int64_t>(vseq->accepted_tokens[0]);
+                    item.tokens.push_back(tk);
+                    item.positions.push_back(p);
+                    item.src_rows.push_back(static_cast<int64_t>(beg + j));
+                }
+            } else {
+                // Decode or spec verify: accepted tokens paired with their corresponding target rows
+                size_t m_acc = vseq->accepted_tokens.size();
+                item.tokens.reserve(m_acc);
+                item.positions.reserve(m_acc);
+                item.src_rows.reserve(m_acc);
+                for (size_t j = 0; j < m_acc; ++j) {
+                    int32_t r_idx = vseq->rows[j];
+                    int32_t p = pos_p[r_idx];
+                    if (p < 0 || p >= max_model_len) continue;
+                    item.tokens.push_back(static_cast<int64_t>(vseq->accepted_tokens[j]));
+                    item.positions.push_back(p);
+                    item.src_rows.push_back(static_cast<int64_t>(r_idx));
+                }
+            }
+            if (!item.tokens.empty()) {
+                active_items.push_back(std::move(item));
+            }
+        }
+
+        if (active_items.empty()) return;
+
+        int32_t n_active = static_cast<int32_t>(active_items.size());
+        int32_t k = resolve_effective_mtp_k(n_active);
+        if (k <= 0) return;
+
+        int32_t max_last_pos = 0;
+        int32_t max_m = 0;
+        int32_t total_step0_rows = 0;
+        for (const auto& it : active_items) {
+            int32_t m_i = static_cast<int32_t>(it.tokens.size());
+            if (m_i > max_m) max_m = m_i;
+            total_step0_rows += m_i;
+            if (it.positions.back() > max_last_pos) max_last_pos = it.positions.back();
+        }
+
+        // Fast path: reuse captured MTP full ACLGraph when eligible!
+        bool full_is_lc = (!disable_sparse_indexer) && (ops.q4_qsa_sparse_idx != nullptr) &&
+                          ((max_last_pos + k) > cfg.indexer_budget + 3);
+        int32_t mtp_lc_tier = 0;
+        if (full_is_lc) {
+            for (int32_t t : longctx_tiers) {
+                if (max_last_pos + k + 1 <= t) { mtp_lc_tier = t; break; }
+            }
+        }
+        int32_t full_b = 0;
+        aclmdlRI full_g = nullptr;
+        if (max_m <= k + 1 && (max_last_pos + k) < max_model_len && (!full_is_lc || mtp_lc_tier > 0)) {
+            full_g = select_mtp_full_graph(n_active, k, full_is_lc, mtp_lc_tier, full_b);
+        }
+
+        if (full_g != nullptr && full_b > 0) {
+            int32_t width = k + 1;
+            int32_t max_rows = full_b * width;
+            int32_t act_pages = std::min(max_pages_per_seq, ((max_last_pos + k + 1) / page_block_tokens) + 2);
+            int32_t cur = 0;
+            mtp.h_qsl[0] = 0;
+            for (int32_t s = 0; s < n_active; ++s) {
+                const auto& it = active_items[s];
+                int32_t m_i = static_cast<int32_t>(it.tokens.size());
+                mtp.h_req_slots[s] = it.req_slot;
+                mtp.h_tail_req_slots[s] = it.req_slot;
+                std::memcpy(mtp.h_block_table + static_cast<size_t>(s) * max_pages_per_seq,
+                            it.pt_row, static_cast<size_t>(act_pages) * 4);
+                for (int32_t j = 0; j < m_i; ++j) {
+                    int32_t dst_r = cur + j;
+                    int32_t p = it.positions[j];
+                    int32_t pc = std::clamp(p / page_block_tokens, 0, act_pages - 1);
+                    mtp.h_tokens[dst_r] = it.tokens[j];
+                    mtp.h_positions[dst_r] = p;
+                    mtp.h_slot_mapping[dst_r] = static_cast<int64_t>(it.pt_row[pc]) * page_block_tokens + (p % page_block_tokens);
+                    mtp.h_row_seq_ids[dst_r] = s;
+                    mtp.h_accept_src_rows[dst_r] = it.src_rows[j];
+                }
+                mtp.h_batch_last_rows[s] = static_cast<int64_t>(cur + m_i - 1);
+                cur += m_i;
+                mtp.h_qsl[s + 1] = cur;
+                int32_t lp = it.positions.back();
+                for (int32_t step_i = 1; step_i < k; ++step_i) {
+                    int32_t tp = lp + step_i;
+                    int32_t pc = std::clamp(tp / page_block_tokens, 0, act_pages - 1);
+                    size_t tidx = static_cast<size_t>(step_i - 1) * max_seqs + s;
+                    mtp.h_tail_positions[tidx] = tp;
+                    mtp.h_tail_slot_mapping[tidx] = static_cast<int64_t>(it.pt_row[pc]) * page_block_tokens + (tp % page_block_tokens);
+                }
+            }
+            for (int32_t s = n_active; s < full_b; ++s) {
+                mtp.h_req_slots[s] = dummy_slot;
+                mtp.h_tail_req_slots[s] = dummy_slot;
+                std::fill_n(mtp.h_block_table + static_cast<size_t>(s) * max_pages_per_seq, act_pages, dummy_kv_page);
+                mtp.h_qsl[s + 1] = cur;
+                mtp.h_batch_last_rows[s] = 0;
+                for (int32_t step_i = 1; step_i < k; ++step_i) {
+                    size_t tidx = static_cast<size_t>(step_i - 1) * max_seqs + s;
+                    mtp.h_tail_positions[tidx] = 1;
+                    mtp.h_tail_slot_mapping[tidx] = -1;
+                }
+            }
+            for (int32_t r = cur; r < max_rows; ++r) {
+                mtp.h_tokens[r] = 0;
+                mtp.h_positions[r] = 1;
+                mtp.h_slot_mapping[r] = -1;
+                mtp.h_row_seq_ids[r] = full_b - 1;
+                mtp.h_accept_src_rows[r] = 0;
+            }
+
+            h2d_async(mtp.tokens_npu, mtp.h_tokens, static_cast<size_t>(max_rows) * 8);
+            h2d_async(mtp.positions_npu, mtp.h_positions, static_cast<size_t>(max_rows) * 4);
+            h2d_async(mtp.req_slots_npu, mtp.h_req_slots, static_cast<size_t>(full_b) * 4);
+            h2d_async(mtp.slot_mapping_npu, mtp.h_slot_mapping, static_cast<size_t>(max_rows) * 8);
+            h2d_async(mtp.row_seq_ids_npu, mtp.h_row_seq_ids, static_cast<size_t>(max_rows) * 4);
+            h2d_async(mtp.accept_src_rows_npu, mtp.h_accept_src_rows, static_cast<size_t>(max_rows) * 8);
+            h2d_async(mtp.qsl_npu, mtp.h_qsl, static_cast<size_t>(full_b + 1) * 4);
+            h2d_async(mtp.batch_last_rows_npu, mtp.h_batch_last_rows, static_cast<size_t>(full_b) * 8);
+            size_t bt_b = (full_b == 1) ? (static_cast<size_t>(act_pages) * 4)
+                                        : (static_cast<size_t>(full_b) * max_pages_per_seq * 4);
+            h2d_async(mtp.block_table_npu, mtp.h_block_table, bt_b);
+            if (k > 1) {
+                h2d_async(mtp.tail_req_slots_npu, mtp.h_tail_req_slots, static_cast<size_t>(full_b) * 4);
+                h2d_async(mtp.tail_positions_npu, mtp.h_tail_positions, static_cast<size_t>(k - 1) * max_seqs * 4);
+                h2d_async(mtp.tail_slot_mapping_npu, mtp.h_tail_slot_mapping, static_cast<size_t>(k - 1) * max_seqs * 8);
+            }
+            q4_acl_check(rt.aclmdlRIExecuteAsync(full_g, stream), "mtp eager->full graph replay", rank);
+        } else {
+            // Batched eager Step 0 (with post-prologue last-row pruning) + Tail Steps 1..k-1
+            int32_t act_pages = std::min(max_pages_per_seq, ((max_last_pos + k + 1) / page_block_tokens) + 2);
+            int32_t cur = 0;
+            mtp.h_qsl[0] = 0;
+            for (int32_t s = 0; s < n_active; ++s) {
+                const auto& it = active_items[s];
+                int32_t m_i = static_cast<int32_t>(it.tokens.size());
+                mtp.h_req_slots[s] = it.req_slot;
+                mtp.h_tail_req_slots[s] = it.req_slot;
+                std::memcpy(mtp.h_block_table + static_cast<size_t>(s) * max_pages_per_seq,
+                            it.pt_row, static_cast<size_t>(act_pages) * 4);
+                for (int32_t j = 0; j < m_i; ++j) {
+                    int32_t dst_r = cur + j;
+                    int32_t p = it.positions[j];
+                    int32_t pc = std::clamp(p / page_block_tokens, 0, act_pages - 1);
+                    mtp.h_tokens[dst_r] = it.tokens[j];
+                    mtp.h_positions[dst_r] = p;
+                    mtp.h_slot_mapping[dst_r] = static_cast<int64_t>(it.pt_row[pc]) * page_block_tokens + (p % page_block_tokens);
+                    mtp.h_row_seq_ids[dst_r] = s;
+                    mtp.h_accept_src_rows[dst_r] = it.src_rows[j];
+                }
+                mtp.h_batch_last_rows[s] = static_cast<int64_t>(cur + m_i - 1);
+                cur += m_i;
+                mtp.h_qsl[s + 1] = cur;
+            }
+            h2d_async(mtp.tokens_npu, mtp.h_tokens, static_cast<size_t>(total_step0_rows) * 8);
+            h2d_async(mtp.positions_npu, mtp.h_positions, static_cast<size_t>(total_step0_rows) * 4);
+            h2d_async(mtp.req_slots_npu, mtp.h_req_slots, static_cast<size_t>(n_active) * 4);
+            h2d_async(mtp.slot_mapping_npu, mtp.h_slot_mapping, static_cast<size_t>(total_step0_rows) * 8);
+            h2d_async(mtp.row_seq_ids_npu, mtp.h_row_seq_ids, static_cast<size_t>(total_step0_rows) * 4);
+            h2d_async(mtp.accept_src_rows_npu, mtp.h_accept_src_rows, static_cast<size_t>(total_step0_rows) * 8);
+            h2d_async(mtp.qsl_npu, mtp.h_qsl, static_cast<size_t>(n_active + 1) * 4);
+            h2d_async(mtp.batch_last_rows_npu, mtp.h_batch_last_rows, static_cast<size_t>(n_active) * 8);
+            size_t bt_b = (n_active == 1) ? (static_cast<size_t>(act_pages) * 4)
+                                          : (static_cast<size_t>(n_active) * max_pages_per_seq * 4);
+            h2d_async(mtp.block_table_npu, mtp.h_block_table, bt_b);
+
+            {
+                rawops_q4_gather_rows_desc_t gd{};
+                gd.struct_size = sizeof(gd);
+                gd.src_bf16 = hyper_buf;
+                gd.indices_i64 = mtp.accept_src_rows_npu;
+                gd.dst_bf16 = mtp.accept_h_buf;
+                gd.num_out = total_step0_rows;
+                gd.D = hc_h;
+                gd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                q4_op_check(ops.q4_gather_rows_bf16(&gd, stream), "mtp eager gather target_h");
+            }
+
+            int32_t max_kv_s0 = max_last_pos + 1;
+            bool step0_lc = (!disable_sparse_indexer) && (ops.q4_qsa_sparse_idx != nullptr) &&
+                            (max_kv_s0 > cfg.indexer_budget + 3);
+            bool prune_s0 = (total_step0_rows > n_active);
+            void* carry_h = emit_mtp_forward(
+                mtp.tokens_npu, mtp.positions_npu, mtp.req_slots_npu,
+                mtp.slot_mapping_npu, mtp.block_table_npu, mtp.qsl_npu,
+                mtp.row_seq_ids_npu, mtp.accept_h_buf,
+                total_step0_rows, n_active, (total_step0_rows == n_active),
+                step0_lc, max_kv_s0,
+                prune_s0 ? mtp.batch_last_rows_npu : nullptr,
+                prune_s0 ? mtp.step_multi_h_buf : nullptr,
+                false);
+            emit_mtp_lm_head_top1(
+                hc_mixed_buf, n_active,
+                mtp.draft_out_tokens_npu,
+                (k > 1) ? mtp.step_tok_i64_buf : nullptr);
+
+            if (k > 1) {
+                h2d_async(mtp.tail_req_slots_npu, mtp.h_tail_req_slots, static_cast<size_t>(n_active) * 4);
+                {
+                    rawops_q4_mtp_idx_k_tail_copy_desc_t tc{};
+                    tc.struct_size = sizeof(tc);
+                    tc.tails_bf16 = mtp.idx_k_tails;
+                    tc.saved_bf16 = mtp.saved_idx_k_tail_buf;
+                    tc.req_slots_i32 = mtp.tail_req_slots_npu;
+                    tc.num_seqs = n_active;
+                    tc.restore_mode = 0;
+                    tc.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                    q4_op_check(ops.q4_mtp_idx_k_tail_copy(&tc, stream), "mtp eager tail save");
+                }
+                for (int32_t step_i = 1; step_i < k; ++step_i) {
+                    size_t row_off = static_cast<size_t>(step_i - 1) * max_seqs;
+                    for (int32_t s = 0; s < n_active; ++s) {
+                        int32_t tp = active_items[s].positions.back() + step_i;
+                        if (tp < max_model_len) {
+                            int32_t pc = std::clamp(tp / page_block_tokens, 0, act_pages - 1);
+                            mtp.h_tail_positions[row_off + s] = tp;
+                            mtp.h_tail_slot_mapping[row_off + s] =
+                                static_cast<int64_t>(active_items[s].pt_row[pc]) * page_block_tokens + (tp % page_block_tokens);
+                        } else {
+                            mtp.h_tail_positions[row_off + s] = max_model_len - 1;
+                            mtp.h_tail_slot_mapping[row_off + s] = -1;
+                        }
+                    }
+                    void* t_pos = q4_byte_off(mtp.tail_positions_npu, row_off * 4);
+                    void* t_sm  = q4_byte_off(mtp.tail_slot_mapping_npu, row_off * 8);
+                    h2d_async(t_pos, mtp.h_tail_positions + row_off, static_cast<size_t>(n_active) * 4);
+                    h2d_async(t_sm, mtp.h_tail_slot_mapping + row_off, static_cast<size_t>(n_active) * 8);
+                    int32_t step_mkv = std::min(max_model_len, max_last_pos + step_i + 1);
+                    bool step_lc = (!disable_sparse_indexer) && (ops.q4_qsa_sparse_idx != nullptr) &&
+                                   (step_mkv > cfg.indexer_budget + 3);
+                    carry_h = emit_mtp_forward(
+                        mtp.step_tok_i64_buf, t_pos, mtp.tail_req_slots_npu,
+                        t_sm, mtp.block_table_npu, decode_qsl_npu,
+                        decode_tok_to_seq_npu, carry_h,
+                        n_active, n_active, true, step_lc, step_mkv,
+                        nullptr, nullptr, false);
+                    emit_mtp_lm_head_top1(
+                        hc_mixed_buf, n_active,
+                        q4_byte_off(mtp.draft_out_tokens_npu, static_cast<size_t>(step_i) * max_seqs * 4),
+                        (step_i + 1 < k) ? mtp.step_tok_i64_buf : nullptr);
+                }
+                {
+                    rawops_q4_mtp_idx_k_tail_copy_desc_t tc{};
+                    tc.struct_size = sizeof(tc);
+                    tc.tails_bf16 = mtp.idx_k_tails;
+                    tc.saved_bf16 = mtp.saved_idx_k_tail_buf;
+                    tc.req_slots_i32 = mtp.tail_req_slots_npu;
+                    tc.num_seqs = n_active;
+                    tc.restore_mode = 1;
+                    tc.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                    q4_op_check(ops.q4_mtp_idx_k_tail_copy(&tc, stream), "mtp eager tail restore");
+                }
+            }
+        }
+
+        if (rank == 0) {
+            d2h_async(mtp.h_draft_out_tokens, mtp.draft_out_tokens_npu,
+                      static_cast<size_t>(k) * max_seqs * 4);
+        }
+        q4_acl_check(rt.aclrtSynchronizeStream(stream), "mtp draft sync", rank);
+
+        if (rank == 0) {
+            for (int32_t s = 0; s < n_active; ++s) {
+                int32_t lp = active_items[s].positions.back();
+                std::vector<int32_t> dtoks;
+                dtoks.reserve(static_cast<size_t>(k));
+                for (int32_t step_i = 0; step_i < k; ++step_i) {
+                    if (lp + step_i + 1 < max_model_len) {
+                        dtoks.push_back(mtp.h_draft_out_tokens[static_cast<size_t>(step_i) * max_seqs + s]);
+                    }
+                }
+                if (!dtoks.empty()) {
+                    out_drafts[active_items[s].req_slot] = std::move(dtoks);
+                }
+            }
+        }
     }
 
     // Lightweight POSIX /dev/shm inter-rank barrier (used only during init & ACLGraph capture)
@@ -2282,21 +3860,21 @@ public:
 
     void ensure_penalty_buffers() {
         if (samp_pen_cols_npu != nullptr) return;
-        samp_pen_cols_npu = dalloc(static_cast<size_t>(max_seqs) * MAX_PEN_PER_ROW * 4, true);
-        samp_pen_vals_npu = dalloc(static_cast<size_t>(max_seqs) * MAX_PEN_PER_ROW * 4, true);
-        samp_pen_cnt_npu  = dalloc(static_cast<size_t>(max_seqs) * 4, true);
-        h_pen_cols = halloc_pinned<int32_t>(static_cast<size_t>(max_seqs) * MAX_PEN_PER_ROW);
-        h_pen_vals = halloc_pinned<float>(static_cast<size_t>(max_seqs) * MAX_PEN_PER_ROW);
-        h_pen_cnt  = halloc_pinned<int32_t>(max_seqs);
+        samp_pen_cols_npu = dalloc(static_cast<size_t>(max_sample_rows) * MAX_PEN_PER_ROW * 4, true);
+        samp_pen_vals_npu = dalloc(static_cast<size_t>(max_sample_rows) * MAX_PEN_PER_ROW * 4, true);
+        samp_pen_cnt_npu  = dalloc(static_cast<size_t>(max_sample_rows) * 4, true);
+        h_pen_cols = halloc_pinned<int32_t>(static_cast<size_t>(max_sample_rows) * MAX_PEN_PER_ROW);
+        h_pen_vals = halloc_pinned<float>(static_cast<size_t>(max_sample_rows) * MAX_PEN_PER_ROW);
+        h_pen_cnt  = halloc_pinned<int32_t>(max_sample_rows);
         slot_pen_hist.resize(static_cast<size_t>(max_seqs + 1));
     }
 
     void ensure_mask_buffers() {
         if (samp_mask_flags_npu != nullptr) return;
-        samp_mask_flags_npu = dalloc(static_cast<size_t>(max_seqs), true);
-        samp_mask_bits_npu  = dalloc(static_cast<size_t>(max_seqs) * mask_words * 4, true);
-        h_mask_flags = halloc_pinned<uint8_t>(max_seqs);
-        h_mask_bits  = halloc_pinned<uint32_t>(static_cast<size_t>(max_seqs) * mask_words);
+        samp_mask_flags_npu = dalloc(static_cast<size_t>(max_sample_rows), true);
+        samp_mask_bits_npu  = dalloc(static_cast<size_t>(max_sample_rows) * mask_words * 4, true);
+        h_mask_flags = halloc_pinned<uint8_t>(max_sample_rows);
+        h_mask_bits  = halloc_pinned<uint32_t>(static_cast<size_t>(max_sample_rows) * mask_words);
     }
 
     // Exact zero-HCCL distributed TP8 stochastic sampler (temperature, top_p, top_k,
@@ -2585,10 +4163,11 @@ public:
         if (total_tokens <= 0 || num_seqs <= 0) return 1;
         if (total_tokens > max_step_tokens) total_tokens = max_step_tokens;
         if (num_seqs > max_seqs) num_seqs = max_seqs;
-        if (num_sample > max_seqs) num_sample = max_seqs;
+        if (num_sample > max_sample_rows) num_sample = max_sample_rows;
 
+        bool is_speculative = (num_spec_tokens > 0 && mtp.w.present);
         bool is_decode      = ((hdr.flags & STEP_FLAG_DECODE_ONLY) != 0) && (total_tokens == num_seqs);
-        bool use_dev_tok    = ((hdr.flags & STEP_FLAG_DEVICE_TOKENS) != 0) && is_decode;
+        bool use_dev_tok    = ((hdr.flags & STEP_FLAG_DEVICE_TOKENS) != 0) && is_decode && !is_speculative;
         bool is_sampling    = ((hdr.flags & STEP_FLAG_SAMPLING) != 0);
         bool is_penalty     = ((hdr.flags & STEP_FLAG_PENALTY) != 0);
         bool is_logit_mask  = ((hdr.flags & STEP_FLAG_LOGIT_MASK) != 0);
@@ -2603,6 +4182,31 @@ public:
         const int32_t* srow_p = shm.plan_sample_row_indices(hdr.step_id);
         const int32_t* pt_p   = shm.plan_global_kv_page_table(hdr.step_id);
 
+        // Identify multi-sample verify sequences directly from qsl & sample_rows so mixed
+        // prefill+verify steps (--spec-mixed-prefill) also save & roll back recurrent states!
+        bool has_verify_seq = false;
+        if (is_speculative && !is_decode && num_sample > 0) {
+            std::vector<int32_t> seq_sc(static_cast<size_t>(num_seqs), 0);
+            for (int32_t i = 0; i < num_sample; ++i) {
+                int32_t sr = srow_p[i];
+                if (sr < 0 || sr >= total_tokens) continue;
+                // Binary search qsl_p[0..num_seqs] for sequence owning row sr
+                int32_t lo = 0, hi = num_seqs - 1;
+                while (lo <= hi) {
+                    int32_t mid = (lo + hi) >> 1;
+                    if (sr < qsl_p[mid]) hi = mid - 1;
+                    else if (sr >= qsl_p[mid + 1]) lo = mid + 1;
+                    else {
+                        if (++seq_sc[mid] > 1) has_verify_seq = true;
+                        break;
+                    }
+                }
+                if (has_verify_seq) break;
+            }
+        }
+        bool is_spec_verify = has_verify_seq;
+        bool is_pure_verify = has_verify_seq && (num_sample == total_tokens) && (total_tokens > num_seqs);
+
         int32_t max_kv_len = 1;
         for (int32_t s = 0; s < num_seqs; ++s) {
             if (slen_p[s] > max_kv_len) max_kv_len = slen_p[s];
@@ -2610,6 +4214,206 @@ public:
         bool is_longctx = (!disable_sparse_indexer) &&
                           (max_kv_len > cfg.indexer_budget + 3) &&
                           (ops.q4_qsa_sparse_idx != nullptr);
+
+        // ---- Fast Zero-CPU-Sync Fused Verify + Rollback + MTP-K ACLGraph Path ----
+        // Only enabled for pure full-sample verify steps (mixed prefill+verify runs eager save+rollback).
+        if (is_pure_verify && !need_stochastic && !use_dev_tok &&
+            total_tokens <= 1024 && num_seqs <= mtp_max_batch_size)
+        {
+            bool sample_is_identity = true;
+            for (int32_t i = 0; i < num_sample; ++i) {
+                if (srow_p[i] != i) { sample_is_identity = false; break; }
+            }
+            int32_t max_q_len = 0;
+            int32_t min_pos = INT32_MAX;
+            int32_t min_last_pos = 0;
+            int32_t max_last_pos_ub = 0;
+            bool slots_clean = sample_is_identity;
+            for (int32_t s = 0; s < num_seqs && slots_clean; ++s) {
+                int32_t beg = qsl_p[s];
+                int32_t end = qsl_p[s + 1];
+                int32_t ql = end - beg;
+                if (ql <= 0 || ql > num_spec_tokens + 1) { slots_clean = false; break; }
+                if (ql > max_q_len) max_q_len = ql;
+                int32_t sl = slot_p[beg];
+                if (mtp.bypassed_slots.count(sl) || (sl >= 0 && sl < max_seqs && mtp.pending_tail_pos[sl] >= 0)) {
+                    slots_clean = false;
+                    break;
+                }
+                if (pos_p[beg] < min_pos) min_pos = pos_p[beg];
+                if (pos_p[beg] > min_last_pos) min_last_pos = pos_p[beg];
+                if (pos_p[end - 1] > max_last_pos_ub) max_last_pos_ub = pos_p[end - 1];
+            }
+
+            int32_t v_k = 0, v_bucket = 0;
+            aclmdlRI vg = slots_clean ? select_verify_graph(num_seqs, max_q_len, is_longctx, max_kv_len, v_k, v_bucket) : nullptr;
+            int32_t mtp_k = resolve_effective_mtp_k(num_seqs);
+            bool mtp_is_lc = false;
+            int32_t mtp_lc_tier = 0;
+            int32_t mtp_bucket = 0;
+            aclmdlRI mg = nullptr;
+            int32_t act_pages = 0;
+            if (vg != nullptr && mtp_k > 0 && max_q_len <= mtp_k + 1 &&
+                classify_fused_mtp_regime(min_pos, min_last_pos, max_last_pos_ub, mtp_k, mtp_is_lc, mtp_lc_tier))
+            {
+                mg = select_mtp_full_graph(num_seqs, mtp_k, mtp_is_lc, mtp_lc_tier, mtp_bucket);
+                act_pages = std::min(max_pages_per_seq,
+                                     ((std::max(max_kv_len, max_last_pos_ub) + mtp_k + 1) / page_block_tokens) + 2);
+                int32_t mtp_cap = mtp_bucket * (mtp_k + 1);
+                if (mg != nullptr && (mtp_bucket > 128 || mtp_cap > 1024 ||
+                                      total_tokens > mtp_cap || act_pages > 2048)) {
+                    mg = nullptr;
+                }
+            }
+
+            if (vg != nullptr && mg != nullptr) {
+                int32_t v_rows = v_bucket * (v_k + 1);
+                for (int32_t s = 0; s < num_seqs; ++s) {
+                    int32_t beg = qsl_p[s];
+                    int32_t end = qsl_p[s + 1];
+                    h_qsl[s] = beg;
+                    int32_t sl = slot_p[beg];
+                    h_req_slots[s] = sl;
+                    const int32_t* pt_row = pt_p + static_cast<size_t>(sl) * max_pages_per_seq;
+                    std::memcpy(h_block_table + static_cast<size_t>(s) * max_pages_per_seq,
+                                pt_row, static_cast<size_t>(act_pages) * 4);
+                    for (int32_t t = beg; t < end; ++t) {
+                        h_tok_to_seq[t] = s;
+                        int32_t ps = pos_p[t];
+                        h_positions[t] = ps;
+                        h_tokens[t] = static_cast<int64_t>(tok_p[t]);
+                        int32_t pc = std::clamp(ps / page_block_tokens, 0, act_pages - 1);
+                        h_slot_mapping[t] = static_cast<int64_t>(pt_row[pc]) * page_block_tokens + (ps % page_block_tokens);
+                    }
+                }
+                h_qsl[num_seqs] = total_tokens;
+                for (int32_t s = num_seqs; s < v_bucket; ++s) {
+                    h_req_slots[s] = dummy_slot;
+                    h_qsl[s + 1] = total_tokens;
+                    std::fill_n(h_block_table + static_cast<size_t>(s) * max_pages_per_seq, act_pages, dummy_kv_page);
+                }
+                for (int32_t t = total_tokens; t < v_rows; ++t) {
+                    h_tokens[t] = 0;
+                    h_positions[t] = 1;
+                    h_slot_mapping[t] = -1;
+                    h_tok_to_seq[t] = v_bucket - 1;
+                }
+
+                h2d_async(token_ids_npu, h_tokens, static_cast<size_t>(v_rows) * 8);
+                h2d_async(positions_npu, h_positions, static_cast<size_t>(v_rows) * 4);
+                h2d_async(req_slots_npu, h_req_slots, static_cast<size_t>(v_bucket) * 4);
+                h2d_async(slot_mapping_npu, h_slot_mapping, static_cast<size_t>(v_rows) * 8);
+                h2d_async(qsl_npu, h_qsl, static_cast<size_t>(v_bucket + 1) * 4);
+                h2d_async(tok_to_seq_npu, h_tok_to_seq, static_cast<size_t>(v_rows) * 4);
+                size_t bt_b = (v_bucket == 1) ? (static_cast<size_t>(act_pages) * 4)
+                                              : (static_cast<size_t>(v_bucket) * max_pages_per_seq * 4);
+                h2d_async(block_table_npu, h_block_table, bt_b);
+
+                // 1) Target Verify ACLGraph (saves intermediate recurrent states + delta rollback)
+                q4_acl_check(rt.aclmdlRIExecuteAsync(vg, stream), "verify graph replay", rank);
+
+                // 2) Device-side Greedy Verify + Rollback Index Gen + 12-Buffer MTP Staging
+                {
+                    rawops_q4_stage_verify_mtp_desc_t sd{};
+                    sd.struct_size = sizeof(sd);
+                    sd.out_tokens_i32 = out_tokens_npu;
+                    sd.token_ids_i64 = token_ids_npu;
+                    sd.positions_i32 = positions_npu;
+                    sd.req_slots_i32 = req_slots_npu;
+                    sd.qsl_i32 = qsl_npu;
+                    sd.runner_bt_i32 = block_table_npu;
+                    sd.rb_dst_i32 = rb_dst_npu;
+                    sd.rb_src_i32 = rb_src_npu;
+                    sd.mtp_tokens_i64 = mtp.tokens_npu;
+                    sd.mtp_positions_i32 = mtp.positions_npu;
+                    sd.mtp_req_slots_i32 = mtp.req_slots_npu;
+                    sd.mtp_slot_mapping_i64 = mtp.slot_mapping_npu;
+                    sd.mtp_row_seq_ids_i32 = mtp.row_seq_ids_npu;
+                    sd.mtp_accept_src_rows_i64 = mtp.accept_src_rows_npu;
+                    sd.mtp_qsl_i32 = mtp.qsl_npu;
+                    sd.mtp_bt_i32 = mtp.block_table_npu;
+                    sd.mtp_batch_last_rows_i64 = mtp.batch_last_rows_npu;
+                    sd.mtp_tail_req_slots_i32 = mtp.tail_req_slots_npu;
+                    sd.mtp_tail_positions_i32 = mtp.tail_positions_npu;
+                    sd.mtp_tail_slot_mapping_i64 = mtp.tail_slot_mapping_npu;
+                    sd.num_seqs = num_seqs;
+                    sd.mtp_bucket = mtp_bucket;
+                    sd.total_verify_rows = total_tokens;
+                    sd.k_draft = mtp_k;
+                    sd.bt_stride = max_pages_per_seq;
+                    sd.active_pages = act_pages;
+                    sd.page_block_tokens = page_block_tokens;
+                    sd.dummy_slot = dummy_slot;
+                    sd.dummy_kv_page = dummy_kv_page;
+                    sd.tail_stride = max_seqs;
+                    q4_op_check(ops.q4_stage_verify_rollback_mtp(&sd, stream), "q4_stage_verify_rollback_mtp");
+                }
+
+                // 3) Single-launch Fused 5-Family Recurrent State Rollback (GDN delta + conv + QSA + PLE)
+                emit_batch_rollback(num_seqs);
+
+                // 4) Single-replay Fused MTP-K Full ACLGraph (Step 0 accept + Tail Steps 1..K-1)
+                q4_acl_check(rt.aclmdlRIExecuteAsync(mg, stream), "fused mtp full graph replay", rank);
+
+                // 5) Single final D2H on rank 0 + 1 sync for the ENTIRE verify+rollback+MTP step!
+                if (rank == 0) {
+                    size_t ob = static_cast<size_t>(total_tokens) * 2 * 4;
+                    d2h_async(h_out_tokens, out_tokens_npu, ob);
+                    d2h_async(h_out_logprobs, out_logprobs_npu, ob);
+                    d2h_async(mtp.h_draft_out_tokens, mtp.draft_out_tokens_npu,
+                              static_cast<size_t>(mtp_k) * max_seqs * 4);
+                }
+                q4_acl_check(rt.aclrtSynchronizeStream(stream), "fused verify+mtp sync", rank);
+
+                if (rank == 0) {
+                    out_num_results = static_cast<uint32_t>(num_seqs);
+                    for (int32_t s = 0; s < num_seqs; ++s) {
+                        int32_t beg = qsl_p[s];
+                        int32_t end = qsl_p[s + 1];
+                        int32_t ql = end - beg;
+                        SeqStepOutput& o = out_results[s];
+                        o.req_slot = static_cast<uint32_t>(slot_p[beg]);
+                        int32_t n_acc = 1;
+                        o.accepted_tokens[0] = h_out_tokens[beg * 2 + 0];
+                        o.accepted_logprobs_bits[0] = h_out_logprobs[beg * 2 + 0];
+                        int32_t prev_pred = o.accepted_tokens[0];
+                        for (int32_t j = 1; j < ql; ++j) {
+                            if (prev_pred != tok_p[beg + j]) break;
+                            int32_t ptok = h_out_tokens[(beg + j) * 2 + 0];
+                            o.accepted_tokens[n_acc] = ptok;
+                            o.accepted_logprobs_bits[n_acc] = h_out_logprobs[(beg + j) * 2 + 0];
+                            prev_pred = ptok;
+                            ++n_acc;
+                        }
+                        o.num_accepted = static_cast<uint32_t>(n_acc);
+                        if (n_acc == 1) {
+                            o.accepted_tokens[1] = h_out_tokens[beg * 2 + 1];
+                            o.accepted_logprobs_bits[1] = h_out_logprobs[beg * 2 + 1];
+                            for (int32_t k = 2; k < 8; ++k) {
+                                o.accepted_tokens[k] = -1;
+                                o.accepted_logprobs_bits[k] = 0u;
+                            }
+                        } else {
+                            for (int32_t k = n_acc; k < 8; ++k) {
+                                o.accepted_tokens[k] = -1;
+                                o.accepted_logprobs_bits[k] = 0u;
+                            }
+                        }
+                        int32_t last_p = pos_p[beg + n_acc - 1];
+                        int32_t valid_k = std::max(0, std::min(mtp_k, max_model_len - (last_p + 1)));
+                        for (int32_t k = 0; k < valid_k; ++k) {
+                            o.next_draft_tokens[k] = mtp.h_draft_out_tokens[static_cast<size_t>(k) * max_seqs + s];
+                        }
+                        for (int32_t k = valid_k; k < 8; ++k) {
+                            o.next_draft_tokens[k] = -1;
+                        }
+                    }
+                }
+                auto t1 = std::chrono::steady_clock::now();
+                return static_cast<uint32_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+            }
+        }
 
         int32_t bucket = 0;
         aclmdlRI chosen_graph = nullptr;
@@ -2772,7 +4576,7 @@ public:
                 h2d(token_ids_npu, h_tokens, static_cast<size_t>(total_tokens) * 8);
             }
 
-            emit_forward_backbone(total_tokens, num_seqs, is_decode, is_longctx, max_kv_len);
+            emit_forward_backbone(total_tokens, num_seqs, is_decode, is_longctx, max_kv_len, is_spec_verify);
 
             if (num_sample > 0) {
                 const void* samp_h = hc_mixed_buf;
@@ -2795,34 +4599,136 @@ public:
                     emit_lm_head_and_top2(samp_h, num_sample);
                 }
 
-                rawops_q4_dev_tok_desc_t dt{};
-                dt.struct_size = sizeof(dt);
-                dt.slot_last_tok_i64 = slot_last_tok_npu;
-                dt.req_slots_i32 = sample_req_slots_npu;
-                dt.tokens_i64 = nullptr;
-                dt.out_tokens_i32 = out_tokens_npu;
-                dt.num_seqs = num_sample;
-                dt.bucket = num_sample;
-                dt.mode = 1;
-                q4_op_check(ops.q4_device_tokens(&dt, stream), "q4_device_tokens(eager write)");
+                if (!is_spec_verify) {
+                    rawops_q4_dev_tok_desc_t dt{};
+                    dt.struct_size = sizeof(dt);
+                    dt.slot_last_tok_i64 = slot_last_tok_npu;
+                    dt.req_slots_i32 = sample_req_slots_npu;
+                    dt.tokens_i64 = nullptr;
+                    dt.out_tokens_i32 = out_tokens_npu;
+                    dt.num_seqs = num_sample;
+                    dt.bucket = num_sample;
+                    dt.mode = 1;
+                    q4_op_check(ops.q4_device_tokens(&dt, stream), "q4_device_tokens(eager write)");
+                }
             }
         }
 
-        // D2H Top-2 outputs on rank 0 (when greedy path ran; stochastic path already populated h_out_*)
-        if (rank == 0 && num_sample > 0 && !need_stochastic) {
+        // D2H Top-2 outputs: rank 0 always; ALL ranks when speculative (all ranks must agree on verify/rollback/MTP!)
+        if ((rank == 0 || is_speculative) && num_sample > 0 && !need_stochastic) {
             size_t b = static_cast<size_t>(num_sample) * 2 * 4;
-            if (rt.aclrtMemcpyAsync) {
-                q4_acl_check(rt.aclrtMemcpyAsync(h_out_tokens, b, out_tokens_npu, b, ACL_MEMCPY_DEVICE_TO_HOST, stream), "D2H tok", rank);
-                q4_acl_check(rt.aclrtMemcpyAsync(h_out_logprobs, b, out_logprobs_npu, b, ACL_MEMCPY_DEVICE_TO_HOST, stream), "D2H lp", rank);
-            } else {
-                q4_acl_check(rt.aclrtSynchronizeStream(stream), "pre D2H sync", rank);
-                q4_acl_check(rt.aclrtMemcpy(h_out_tokens, b, out_tokens_npu, b, ACL_MEMCPY_DEVICE_TO_HOST), "D2H tok", rank);
-                q4_acl_check(rt.aclrtMemcpy(h_out_logprobs, b, out_logprobs_npu, b, ACL_MEMCPY_DEVICE_TO_HOST), "D2H lp", rank);
-            }
+            d2h_async(h_out_tokens, out_tokens_npu, b);
+            d2h_async(h_out_logprobs, out_logprobs_npu, b);
         }
         q4_acl_check(rt.aclrtSynchronizeStream(stream), "step sync", rank);
 
-        if (rank == 0 && num_sample > 0) {
+        if (is_speculative) {
+            // CPU verify_batch (identical on all ranks) + rollback (if is_spec_verify) + MTP eager draft
+            std::vector<VerifiedSeq> verified;
+            verified.reserve(static_cast<size_t>(num_seqs));
+            if (num_sample > 0) {
+                // Map sample row index -> position in out_tokens
+                std::unordered_map<int32_t, int32_t> row_to_out;
+                row_to_out.reserve(static_cast<size_t>(num_sample) * 2 + 1);
+                for (int32_t i = 0; i < num_sample; ++i) {
+                    int32_t sr = (chosen_graph != nullptr) ? i : srow_p[i];
+                    row_to_out[sr] = i;
+                }
+                for (int32_t s = 0; s < num_seqs; ++s) {
+                    int32_t beg = is_decode ? s : qsl_p[s];
+                    int32_t end = is_decode ? (s + 1) : qsl_p[s + 1];
+                    std::vector<int32_t> s_rows;
+                    std::vector<int32_t> s_outs;
+                    for (int32_t r = beg; r < end; ++r) {
+                        auto it = row_to_out.find(r);
+                        if (it != row_to_out.end()) {
+                            s_rows.push_back(r);
+                            s_outs.push_back(it->second);
+                        }
+                    }
+                    if (s_rows.empty()) continue;
+                    VerifiedSeq vs;
+                    vs.batch_index = s;
+                    vs.req_slot = slot_p[s_rows[0]];
+                    vs.rows = s_rows;
+                    int32_t o0 = s_outs[0];
+                    vs.accepted_tokens.push_back(h_out_tokens[o0 * 2 + 0]);
+                    vs.accepted_logprobs.push_back(h_out_logprobs[o0 * 2 + 0]);
+                    vs.runner_up_token = h_out_tokens[o0 * 2 + 1];
+                    vs.runner_up_lp = h_out_logprobs[o0 * 2 + 1];
+                    int32_t prev_pred = vs.accepted_tokens[0];
+                    for (size_t j = 1; j < s_rows.size(); ++j) {
+                        if (prev_pred != tok_p[s_rows[j]]) break;
+                        int32_t oj = s_outs[j];
+                        int32_t ptok = h_out_tokens[oj * 2 + 0];
+                        vs.accepted_tokens.push_back(ptok);
+                        vs.accepted_logprobs.push_back(h_out_logprobs[oj * 2 + 0]);
+                        prev_pred = ptok;
+                    }
+                    verified.push_back(std::move(vs));
+                }
+            }
+
+            if (is_spec_verify) {
+                int32_t num_rb = 0;
+                for (const auto& vs : verified) {
+                    int32_t ql = static_cast<int32_t>(vs.rows.size());
+                    int32_t n_acc = static_cast<int32_t>(vs.accepted_tokens.size());
+                    if (ql > 1 && n_acc >= 1 && n_acc < ql) {
+                        h_rb_dst[num_rb] = vs.req_slot;
+                        h_rb_src[num_rb] = vs.batch_index * 4 + (n_acc - 1);
+                        ++num_rb;
+                    }
+                }
+                if (num_rb > 0) {
+                    h2d_async(rb_dst_npu, h_rb_dst, static_cast<size_t>(num_rb) * 4);
+                    h2d_async(rb_src_npu, h_rb_src, static_cast<size_t>(num_rb) * 4);
+                    emit_batch_rollback(num_rb);
+                }
+            }
+
+            std::unordered_map<int32_t, std::vector<int32_t>> drafts;
+            run_mtp_draft_eager(verified, tok_p, pos_p, slot_p, qsl_p, pt_p, num_seqs, is_decode, drafts);
+            // Ensure rollback stream is drained even if drafts was empty (e.g. bypassed)
+            if (drafts.empty()) {
+                q4_acl_check(rt.aclrtSynchronizeStream(stream), "spec post-rollback sync", rank);
+            }
+
+            if (rank == 0 && !verified.empty()) {
+                out_num_results = static_cast<uint32_t>(verified.size());
+                for (size_t i = 0; i < verified.size(); ++i) {
+                    const auto& vs = verified[i];
+                    SeqStepOutput& o = out_results[i];
+                    o.req_slot = static_cast<uint32_t>(vs.req_slot);
+                    int32_t n_acc = static_cast<int32_t>(std::min<size_t>(vs.accepted_tokens.size(), 8));
+                    o.num_accepted = static_cast<uint32_t>(n_acc);
+                    for (int32_t k = 0; k < n_acc; ++k) {
+                        o.accepted_tokens[k] = vs.accepted_tokens[k];
+                        o.accepted_logprobs_bits[k] = vs.accepted_logprobs[k];
+                    }
+                    if (n_acc == 1) {
+                        o.accepted_tokens[1] = vs.runner_up_token;
+                        o.accepted_logprobs_bits[1] = vs.runner_up_lp;
+                        for (int32_t k = 2; k < 8; ++k) {
+                            o.accepted_tokens[k] = -1;
+                            o.accepted_logprobs_bits[k] = 0u;
+                        }
+                    } else {
+                        for (int32_t k = n_acc; k < 8; ++k) {
+                            o.accepted_tokens[k] = -1;
+                            o.accepted_logprobs_bits[k] = 0u;
+                        }
+                    }
+                    auto dit = drafts.find(vs.req_slot);
+                    int32_t nd = 0;
+                    if (dit != drafts.end()) {
+                        nd = static_cast<int32_t>(std::min<size_t>(dit->second.size(), 8));
+                        for (int32_t k = 0; k < nd; ++k) o.next_draft_tokens[k] = dit->second[k];
+                    }
+                    for (int32_t k = nd; k < 8; ++k) o.next_draft_tokens[k] = -1;
+                }
+            }
+        } else if (rank == 0 && num_sample > 0) {
             out_num_results = static_cast<uint32_t>(num_sample);
             for (int32_t i = 0; i < num_sample; ++i) {
                 SeqStepOutput& o = out_results[i];
@@ -2852,6 +4758,14 @@ public:
             if (kv.second) rt.aclmdlRIDestroy(kv.second);
         }
         longctx_decode_graphs.clear();
+        for (auto& kv : verify_graphs) {
+            if (kv.second) rt.aclmdlRIDestroy(kv.second);
+        }
+        verify_graphs.clear();
+        for (auto& kv : mtp.full_graphs) {
+            if (kv.second) rt.aclmdlRIDestroy(kv.second);
+        }
+        mtp.full_graphs.clear();
         if (rt.aclrtIpcMemClose) {
             for (const auto& k : imported_keys) (void)rt.aclrtIpcMemClose(k.c_str());
         }

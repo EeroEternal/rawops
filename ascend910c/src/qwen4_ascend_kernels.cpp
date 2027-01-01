@@ -11008,7 +11008,7 @@ extern "C" __global__ __aicore__ void qwen4_mtp_fuse_streams(
 
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
-    pipe.InitBuffer(ub, 48 * 1024);
+    pipe.InitBuffer(ub, 64 * 1024);
     uint32_t off = 0;
     auto eBf16 = Q4UbAlloc<bfloat16_t>(ub, hidden_size, off);
     auto hBf16 = Q4UbAlloc<bfloat16_t>(ub, hidden_size, off);
@@ -11144,8 +11144,9 @@ extern "C" __global__ __aicore__ void qwen4_stage_verify_rollback_mtp(
     int32_t bid = AscendC::GetBlockIdx();
     int32_t mtp_max_rows = mtp_bucket * (k_draft + 1);
     if (bid != 0 || num_seqs <= 0 || mtp_bucket < num_seqs || mtp_bucket > MAX_SEQS ||
-        k_draft <= 0 || k_draft > MAX_TAIL_STEPS || total_verify_rows <= 0 ||
+        k_draft <= 0 || k_draft > 3 || total_verify_rows <= 0 ||
         total_verify_rows > MAX_ROWS || mtp_max_rows <= 0 || mtp_max_rows > MAX_ROWS ||
+        total_verify_rows > mtp_max_rows ||
         active_pages <= 0 || active_pages > MAX_PAGES || page_block_tokens <= 0) {
         return;
     }
@@ -11233,10 +11234,12 @@ extern "C" __global__ __aicore__ void qwen4_stage_verify_rollback_mtp(
         int32_t beg = qslBuf.GetValue(s);
         int32_t end = qslBuf.GetValue(s + 1);
         int32_t q_len = end - beg;
+        if (q_len < 0) q_len = 0;
+        if (q_len > 4) q_len = 4;
         int32_t req_slot = reqSlotsBuf.GetValue(s);
 
-        int32_t n_acc = 1;
-        int32_t prev_pred = outTokBuf.GetValue(beg * 2);
+        int32_t n_acc = (q_len > 0) ? 1 : 0;
+        int32_t prev_pred = (q_len > 0) ? outTokBuf.GetValue(beg * 2) : 0;
         for (int32_t j = 1; j < q_len; ++j) {
             int64_t inp_tok = tokIdsBuf.GetValue(beg + j);
             if (static_cast<int64_t>(prev_pred) != inp_tok) {
@@ -11244,6 +11247,9 @@ extern "C" __global__ __aicore__ void qwen4_stage_verify_rollback_mtp(
             }
             n_acc += 1;
             prev_pred = outTokBuf.GetValue((beg + j) * 2);
+        }
+        if (cur + n_acc > mtp_max_rows) {
+            n_acc = mtp_max_rows - cur;
         }
 
         if (q_len > 1 && n_acc >= 1 && n_acc < q_len) {
