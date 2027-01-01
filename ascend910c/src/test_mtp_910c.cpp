@@ -12,6 +12,7 @@
 #include "acl/acl.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -83,14 +84,18 @@ bool test_contracts(aclrtStream st) {
     ok &= check(rawops_q4_gather_rows_i32(nullptr, st) == -1, "gather_i32 null");
     ok &= check(rawops_q4_extract_top1_i32_i64(nullptr, st) == -1, "extract_top1 null");
 
-    // 2. Bad dims & zero-row no-ops
+    // 2. Bad dims, overflow bounds, unknown flags & zero-row no-ops
     {
         rawops_q4_ungrouped_rmsnorm_desc_t d{};
         d.struct_size = sizeof(d);
         d.x = &dummy; d.w = &dummy; d.out = &dummy;
         d.num_rows = 0; d.D = 2560; d.eps = 1e-6f;
         ok &= check(rawops_q4_ungrouped_rmsnorm(&d, st) == 0, "ungrouped zero rows");
-        d.D = 10248;
+        d.num_rows = INT32_MAX - 47;
+        ok &= check(rawops_q4_ungrouped_rmsnorm(&d, st) == -1, "ungrouped num_rows overflow guard");
+        d.num_rows = 1; d.flags = 1u;
+        ok &= check(rawops_q4_ungrouped_rmsnorm(&d, st) == -1, "ungrouped bad flags");
+        d.flags = 0u; d.D = 10248;
         ok &= check(rawops_q4_ungrouped_rmsnorm(&d, st) == -1, "ungrouped D>10240");
         d.D = 2562;
         ok &= check(rawops_q4_ungrouped_rmsnorm(&d, st) == -1, "ungrouped unaligned D");
@@ -101,8 +106,12 @@ bool test_contracts(aclrtStream st) {
         d.fc_emb = &dummy; d.fc_hid = &dummy; d.out = &dummy;
         d.num_rows = 0; d.H = 2560;
         ok &= check(rawops_q4_mtp_fuse_streams(&d, st) == 0, "fuse zero rows");
-        d.H = 5000;
+        d.num_rows = (INT32_MAX - 48) / 4 + 1;
+        ok &= check(rawops_q4_mtp_fuse_streams(&d, st) == -1, "fuse num_rows*4 overflow guard");
+        d.num_rows = 1; d.H = 5000;
         ok &= check(rawops_q4_mtp_fuse_streams(&d, st) == -1, "fuse H>4096");
+        d.H = 2560; d.flags = 1u;
+        ok &= check(rawops_q4_mtp_fuse_streams(&d, st) == -1, "fuse bad flags");
     }
     {
         rawops_q4_mtp_idx_k_tail_copy_desc_t d{};
@@ -110,8 +119,59 @@ bool test_contracts(aclrtStream st) {
         d.tails_bf16 = &dummy; d.saved_bf16 = &dummy; d.req_slots_i32 = &dummy;
         d.num_seqs = 0; d.restore_mode = 0;
         ok &= check(rawops_q4_mtp_idx_k_tail_copy(&d, st) == 0, "tail zero seqs");
-        d.restore_mode = 2;
+        d.num_seqs = INT32_MAX - 47;
+        ok &= check(rawops_q4_mtp_idx_k_tail_copy(&d, st) == -1, "tail num_seqs overflow guard");
+        d.num_seqs = 1; d.restore_mode = 2;
         ok &= check(rawops_q4_mtp_idx_k_tail_copy(&d, st) == -1, "tail bad mode");
+    }
+    {
+        rawops_q4_gather_rows_desc_t d{};
+        d.struct_size = sizeof(d);
+        d.src_bf16 = &dummy; d.indices_i64 = &dummy; d.dst_bf16 = &dummy;
+        d.num_out = 0; d.D = 4;
+        ok &= check(rawops_q4_gather_rows_bf16(&d, st) == 0, "gather_bf16 zero rows");
+        d.num_out = INT32_MAX - 47;
+        ok &= check(rawops_q4_gather_rows_bf16(&d, st) == -1, "gather_bf16 overflow guard");
+    }
+    {
+        rawops_q4_batch_rollback_desc_t d{};
+        d.struct_size = sizeof(d);
+        d.ssm_states = &dummy; d.save_ssm_states = &dummy; d.save_ssm_deltas = &dummy;
+        d.conv_states = &dummy; d.save_conv_states = &dummy;
+        d.idx_k_tails = &dummy; d.save_idx_k_tails = &dummy;
+        d.ple_conv_state = &dummy; d.save_ple_conv = &dummy;
+        d.ple_tok_hist = &dummy; d.save_ple_hist = &dummy;
+        d.dst_slots_i32 = &dummy; d.src_slots_i32 = &dummy;
+        d.n_gdn_layers = 36; d.n_qsa_layers = 12;
+        d.max_slots_state = 8; d.max_slots_save = 32; d.max_slots_save_ssm = 8;
+        d.n_v = 6; d.conv_dim = 1280; d.hc_hidden = 10240;
+        d.num_rb = 0;
+        ok &= check(rawops_q4_batch_rollback_states(&d, st) == 0, "rollback zero num_rb");
+        d.num_rb = 10000000; // 1e7 * 36 * 6 > INT32_MAX - 48
+        ok &= check(rawops_q4_batch_rollback_states(&d, st) == -1, "rollback total_tasks overflow guard");
+        d.num_rb = 1; d.n_v = 65;
+        ok &= check(rawops_q4_batch_rollback_states(&d, st) == -1, "rollback n_v > 64");
+        d.n_v = 6; d.n_gdn_layers = 1025;
+        ok &= check(rawops_q4_batch_rollback_states(&d, st) == -1, "rollback n_gdn_layers > 1024");
+    }
+    {
+        rawops_q4_stage_verify_mtp_desc_t d{};
+        d.struct_size = sizeof(d);
+        d.out_tokens_i32 = &dummy; d.token_ids_i64 = &dummy; d.positions_i32 = &dummy;
+        d.req_slots_i32 = &dummy; d.qsl_i32 = &dummy; d.runner_bt_i32 = &dummy;
+        d.rb_dst_i32 = &dummy; d.rb_src_i32 = &dummy;
+        d.mtp_tokens_i64 = &dummy; d.mtp_positions_i32 = &dummy; d.mtp_req_slots_i32 = &dummy;
+        d.mtp_slot_mapping_i64 = &dummy; d.mtp_row_seq_ids_i32 = &dummy; d.mtp_accept_src_rows_i64 = &dummy;
+        d.mtp_qsl_i32 = &dummy; d.mtp_bt_i32 = &dummy; d.mtp_batch_last_rows_i64 = &dummy;
+        d.mtp_tail_req_slots_i32 = &dummy; d.mtp_tail_positions_i32 = &dummy; d.mtp_tail_slot_mapping_i64 = &dummy;
+        d.num_seqs = 4; d.mtp_bucket = 4; d.k_draft = 4; d.total_verify_rows = 16;
+        d.bt_stride = 16; d.active_pages = 8; d.page_block_tokens = 16;
+        d.dummy_slot = 64; d.dummy_kv_page = 1024; d.tail_stride = 8;
+        ok &= check(rawops_q4_stage_verify_rollback_mtp(&d, st) == -1, "stage k_draft > 3 rejected");
+        d.k_draft = 1; d.total_verify_rows = 12; // > mtp_bucket*(k_draft+1) = 8 (adaptive K drop)
+        ok &= check(rawops_q4_stage_verify_rollback_mtp(&d, st) == -1, "stage total_verify_rows > mtp_max_rows rejected");
+        d.total_verify_rows = 8; d.dummy_slot = -1;
+        ok &= check(rawops_q4_stage_verify_rollback_mtp(&d, st) == -1, "stage negative dummy_slot rejected");
     }
     {
         rawops_q4_gdn_rec_desc_t d{};
@@ -281,9 +341,9 @@ bool test_mtp_ops(aclrtStream st) {
         }
     }
 
-    // 2. mtp_fuse_streams
-    {
-        const int32_t T = 6, H = 2560;
+    // 2. mtp_fuse_streams (both H=2560 and max supported H=4096 verifying 64 KiB UB)
+    for (int32_t H : {2560, 4096}) {
+        const int32_t T = 6;
         std::vector<uint16_t> he(static_cast<size_t>(T) * H), hh(static_cast<size_t>(T) * 4 * H);
         for (auto& v : he) v = f32_to_bf16(dist(rng));
         for (auto& v : hh) v = f32_to_bf16(dist(rng));

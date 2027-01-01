@@ -939,7 +939,7 @@ extern "C" __global__ __aicore__ void qwen4_hc_down_act_prefill(
 
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
-    pipe.InitBuffer(ub, 48 * 1024);
+    pipe.InitBuffer(ub, 64 * 1024);
     uint32_t off = 0;
     auto inBf16_0 = Q4UbAlloc<bfloat16_t>(ub, BATCH * in_stride_al, off);
     auto inBf16_1 = Q4UbAlloc<bfloat16_t>(ub, BATCH * in_stride_al, off);
@@ -2892,7 +2892,7 @@ extern "C" __global__ __aicore__ void qwen4_gdn_conv1d(
 
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
-    pipe.InitBuffer(ub, 48 * 1024);
+    pipe.InitBuffer(ub, 64 * 1024);
     uint32_t off = 0;
     auto stBf16 = Q4UbAlloc<bfloat16_t>(ub, 3 * CHUNK, off);
     auto wBf16 = Q4UbAlloc<bfloat16_t>(ub, 4 * CHUNK, off);
@@ -6451,7 +6451,7 @@ extern "C" __global__ __aicore__ void qwen4_qsa_qkv_norm_rope_scatter(
 
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
-    pipe.InitBuffer(ub, 48 * 1024);
+    pipe.InitBuffer(ub, 64 * 1024);
     uint32_t off = 0;
     auto qwBf16 = Q4UbAlloc<bfloat16_t>(ub, Q4_QSA_D, off);
     auto kwBf16 = Q4UbAlloc<bfloat16_t>(ub, Q4_QSA_D, off);
@@ -7316,7 +7316,7 @@ extern "C" __global__ __aicore__ void qwen4_qsa_idx_k_compress_prefill_fwd(
     // UB arena: 0.5 + 8 + 2 + 2 + 8 + 2 + 2 + 0.5 + 4 + 3 = 32 KB (< 48 KB).
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
-    pipe.InitBuffer(ub, 48 * 1024);
+    pipe.InitBuffer(ub, 64 * 1024);
     uint32_t off = 0;
     auto wFp32 = Q4UbAlloc<float>(ub, Q4_IDX_D, off);                   // 0.5 KB
     auto k16Bf16_0 = Q4UbAlloc<bfloat16_t>(ub, 16 * Q4_IDX_D, off);     // 4 KB
@@ -8611,7 +8611,7 @@ extern "C" __global__ __aicore__ void qwen4_qsa_gather_sparse_kv(
 
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
-    pipe.InitBuffer(ub, 48 * 1024);
+    pipe.InitBuffer(ub, 64 * 1024);
     uint32_t off = 0;
     auto btCache = Q4UbAlloc<int32_t>(ub, BT_CACHE_CAP, off);      // 8 KB
     auto blkBuf = Q4UbAlloc<int32_t>(ub, BLK_CHUNK, off);          // 128 B
@@ -11008,7 +11008,7 @@ extern "C" __global__ __aicore__ void qwen4_mtp_fuse_streams(
 
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
-    pipe.InitBuffer(ub, 48 * 1024);
+    pipe.InitBuffer(ub, 64 * 1024);
     uint32_t off = 0;
     auto eBf16 = Q4UbAlloc<bfloat16_t>(ub, hidden_size, off);
     auto hBf16 = Q4UbAlloc<bfloat16_t>(ub, hidden_size, off);
@@ -11144,8 +11144,9 @@ extern "C" __global__ __aicore__ void qwen4_stage_verify_rollback_mtp(
     int32_t bid = AscendC::GetBlockIdx();
     int32_t mtp_max_rows = mtp_bucket * (k_draft + 1);
     if (bid != 0 || num_seqs <= 0 || mtp_bucket < num_seqs || mtp_bucket > MAX_SEQS ||
-        k_draft <= 0 || k_draft > MAX_TAIL_STEPS || total_verify_rows <= 0 ||
+        k_draft <= 0 || k_draft > 3 || total_verify_rows <= 0 ||
         total_verify_rows > MAX_ROWS || mtp_max_rows <= 0 || mtp_max_rows > MAX_ROWS ||
+        total_verify_rows > mtp_max_rows ||
         active_pages <= 0 || active_pages > MAX_PAGES || page_block_tokens <= 0) {
         return;
     }
@@ -11233,10 +11234,12 @@ extern "C" __global__ __aicore__ void qwen4_stage_verify_rollback_mtp(
         int32_t beg = qslBuf.GetValue(s);
         int32_t end = qslBuf.GetValue(s + 1);
         int32_t q_len = end - beg;
+        if (q_len < 0) q_len = 0;
+        if (q_len > 4) q_len = 4;
         int32_t req_slot = reqSlotsBuf.GetValue(s);
 
-        int32_t n_acc = 1;
-        int32_t prev_pred = outTokBuf.GetValue(beg * 2);
+        int32_t n_acc = (q_len > 0) ? 1 : 0;
+        int32_t prev_pred = (q_len > 0) ? outTokBuf.GetValue(beg * 2) : 0;
         for (int32_t j = 1; j < q_len; ++j) {
             int64_t inp_tok = tokIdsBuf.GetValue(beg + j);
             if (static_cast<int64_t>(prev_pred) != inp_tok) {
@@ -11244,6 +11247,9 @@ extern "C" __global__ __aicore__ void qwen4_stage_verify_rollback_mtp(
             }
             n_acc += 1;
             prev_pred = outTokBuf.GetValue((beg + j) * 2);
+        }
+        if (cur + n_acc > mtp_max_rows) {
+            n_acc = mtp_max_rows - cur;
         }
 
         if (q_len > 1 && n_acc >= 1 && n_acc < q_len) {

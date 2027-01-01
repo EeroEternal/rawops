@@ -561,6 +561,7 @@ typedef struct rawops_q4_tp_sample_prep_desc_t {
 } rawops_q4_tp_sample_prep_desc_t;
 
 // 22. Ungrouped Gemma RMSNorm (for MTP pre_fc_norm_embedding [H] & pre_fc_norm_hidden [4*H])
+//     Contract: flags == 0, 0 <= num_rows <= INT32_MAX - 48, 1 <= D <= 10240, (D & 15) == 0, max_aiv >= 0.
 typedef struct rawops_q4_ungrouped_rmsnorm_desc_t {
     uint32_t    struct_size;
     uint32_t    flags;
@@ -574,6 +575,7 @@ typedef struct rawops_q4_ungrouped_rmsnorm_desc_t {
 } rawops_q4_ungrouped_rmsnorm_desc_t;
 
 // 23. MTP 4-stream residual fusion: out[r, b, d] = bf16(fc_emb[r, d] + fc_hid[r, b, d])
+//     Contract: flags == 0, 0 <= num_rows <= (INT32_MAX - 48) / 4, 1 <= H <= 4096, (H & 15) == 0, max_aiv >= 0.
 typedef struct rawops_q4_mtp_fuse_streams_desc_t {
     uint32_t    struct_size;
     uint32_t    flags;
@@ -586,6 +588,7 @@ typedef struct rawops_q4_mtp_fuse_streams_desc_t {
 } rawops_q4_mtp_fuse_streams_desc_t;
 
 // 24. MTP QSA idx_k_tails save (restore_mode=0) / restore (restore_mode=1) for ACLGraph tail steps
+//     Contract: flags == 0, 0 <= num_seqs <= INT32_MAX - 48, restore_mode in {0, 1}, max_aiv >= 0.
 typedef struct rawops_q4_mtp_idx_k_tail_copy_desc_t {
     uint32_t    struct_size;
     uint32_t    flags;
@@ -598,6 +601,10 @@ typedef struct rawops_q4_mtp_idx_k_tail_copy_desc_t {
 } rawops_q4_mtp_idx_k_tail_copy_desc_t;
 
 // 25. Single-launch Fused Batch State Rollback (and Hybrid APC full-state copy when save_ssm_deltas == NULL)
+//     Contract: flags == 0, 0 <= num_rb <= INT32_MAX - 48, 0 <= n_gdn_layers <= 1024,
+//               0 <= n_qsa_layers <= 1024, 1 <= n_v <= 64, max_slots_* > 0,
+//               1 <= conv_dim, hc_hidden <= 1048576 (16-aligned), max_aiv >= 0,
+//               total_tasks = (save_ssm_deltas ? num_rb*n_gdn_layers*n_v : 0) + num_rb*n_gdn_layers + num_rb <= INT32_MAX - 48.
 typedef struct rawops_q4_batch_rollback_desc_t {
     uint32_t    struct_size;
     uint32_t    flags;
@@ -627,6 +634,12 @@ typedef struct rawops_q4_batch_rollback_desc_t {
 } rawops_q4_batch_rollback_desc_t;
 
 // 26. Device-side Zero-CPU-Sync Greedy Verify + Rollback + MTP-K Full-Graph Staging
+//     Contract: flags == 0, 1 <= num_seqs <= mtp_bucket <= 128, 1 <= k_draft <= 3 (matches s*4 & 3-delta rollback),
+//               1 <= total_verify_rows <= mtp_bucket * (k_draft + 1) <= 1024,
+//               1 <= active_pages <= 2048, bt_stride >= active_pages, page_block_tokens > 0,
+//               dummy_slot >= 0, dummy_kv_page >= 0, tail_stride >= mtp_bucket.
+//     Preconditions: qsl_i32[0] == 0, monotonically non-decreasing with qsl_i32[num_seqs] == total_verify_rows,
+//               and 0 <= qsl_i32[s+1] - qsl_i32[s] <= 4 for each s in [0, num_seqs).
 typedef struct rawops_q4_stage_verify_mtp_desc_t {
     uint32_t    struct_size;
     uint32_t    flags;

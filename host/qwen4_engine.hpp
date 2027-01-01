@@ -3372,6 +3372,9 @@ public:
                 mtp.row_seq_ids_npu, mh_dev,
                 n_rows, 1, (n_rows == 1), false, mkv,
                 nullptr, nullptr, true);
+            // Drain stream before returning so subsequent chunk/active staging never overwrites
+            // shared mtp.h_* pinned buffers or mtp.*_npu staging while async DMA/kernels are in flight!
+            q4_acl_check(rt.aclrtSynchronizeStream(stream), "mtp kv_only sync", rank);
         };
 
         struct ActiveItem {
@@ -4226,13 +4229,15 @@ public:
             int32_t mtp_bucket = 0;
             aclmdlRI mg = nullptr;
             int32_t act_pages = 0;
-            if (vg != nullptr && mtp_k > 0 &&
+            if (vg != nullptr && mtp_k > 0 && max_q_len <= mtp_k + 1 &&
                 classify_fused_mtp_regime(min_pos, min_last_pos, max_last_pos_ub, mtp_k, mtp_is_lc, mtp_lc_tier))
             {
                 mg = select_mtp_full_graph(num_seqs, mtp_k, mtp_is_lc, mtp_lc_tier, mtp_bucket);
                 act_pages = std::min(max_pages_per_seq,
                                      ((std::max(max_kv_len, max_last_pos_ub) + mtp_k + 1) / page_block_tokens) + 2);
-                if (mg != nullptr && (mtp_bucket > 128 || mtp_bucket * (mtp_k + 1) > 1024 || act_pages > 2048)) {
+                int32_t mtp_cap = mtp_bucket * (mtp_k + 1);
+                if (mg != nullptr && (mtp_bucket > 128 || mtp_cap > 1024 ||
+                                      total_tokens > mtp_cap || act_pages > 2048)) {
                     mg = nullptr;
                 }
             }
