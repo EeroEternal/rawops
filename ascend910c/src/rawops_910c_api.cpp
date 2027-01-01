@@ -424,7 +424,7 @@ int32_t rawops_910c_moe_w8a8(
     }
 
     // Stage 5 (AIV_ONLY, 0 SyncAll): Direct c2_i32 Dequant + Weighted Reduce + Shared Add
-    int32_t tile_h = (T >= 16 && (H & 511) == 0) ? 512 : 256;
+    int32_t tile_h = (T >= 8 && (H & 511) == 0) ? 512 : 256;
     int32_t total_htasks = T * (H / tile_h);
     uint32_t k5_grid = static_cast<uint32_t>(
         total_htasks < static_cast<int32_t>(aiv_grid) ? total_htasks : static_cast<int32_t>(aiv_grid));

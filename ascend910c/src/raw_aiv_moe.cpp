@@ -150,16 +150,27 @@ extern "C" __global__ __aicore__ void raw_910c_aiv_moe_route_quant_zz(
         }
     }
 
-    // Collect this core's assigned slots (division-free!)
+    // Collect this core's assigned slots (division-free!).
+    // When num_slots < v_num (all decode c1..c32), dedicate v_id==0 exclusively to metadata MTE3
+    // writes and assign slot s -> core (s + 1) so worker cores NEVER stall behind v_id==0!
     constexpr int32_t MAX_MY_SLOTS = 8;
     int32_t n_my_slots = 0;
     int16_t my_slot_ids[MAX_MY_SLOTS];
     uint8_t my_slot_cnt[MAX_MY_SLOTS];
     int16_t my_slot_toks[MAX_MY_SLOTS][16];
-    for (int32_t slot = v_id; slot < num_slots && n_my_slots < MAX_MY_SLOTS; slot += v_num) {
-        my_slot_ids[n_my_slots] = static_cast<int16_t>(slot);
-        my_slot_cnt[n_my_slots] = 0;
-        n_my_slots += 1;
+    const bool dedicate_meta_core = (num_slots > 0 && num_slots < v_num);
+    if (dedicate_meta_core) {
+        if (v_id >= 1 && v_id <= num_slots) {
+            my_slot_ids[0] = static_cast<int16_t>(v_id - 1);
+            my_slot_cnt[0] = 0;
+            n_my_slots = 1;
+        }
+    } else {
+        for (int32_t slot = v_id; slot < num_slots && n_my_slots < MAX_MY_SLOTS; slot += v_num) {
+            my_slot_ids[n_my_slots] = static_cast<int16_t>(slot);
+            my_slot_cnt[n_my_slots] = 0;
+            n_my_slots += 1;
+        }
     }
 
     auto tokMapUb = raw_moe_ub_alloc<int32_t>(ub, T * RAW_MOE_MAP_STRIDE, off);
@@ -236,7 +247,12 @@ extern "C" __global__ __aicore__ void raw_910c_aiv_moe_route_quant_zz(
         return;
     }
 
-    AscendC::PipeBarrier<PIPE_ALL>();
+    if (v_id == 0) {
+        AscendC::PipeBarrier<PIPE_ALL>();
+    } else {
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+    }
 
     // Phase B: Reclaim entire UB for fused per-slot BF16 -> INT8 quant + ZZ pack (0 SyncAll!)
     uint32_t qoff = 0;
@@ -726,8 +742,18 @@ __aicore__ inline void run_raw_moe_dequant_reduce(
         sgG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(shared_gate_gm));
     }
 
+    int32_t preload_slots = (T <= 1) ? 8 : ((T * 3 < 16) ? 16 : (T * 3));
+    if (preload_slots > 64) preload_slots = 64;
+    if (preload_slots > T * top_k) preload_slots = T * top_k;
+    if (preload_slots > RAW_MOE_MAX_SLOTS) preload_slots = RAW_MOE_MAX_SLOTS;
+    int32_t preload_n_al = (preload_slots + 7) & ~7;
+
+    // Issue ALL metadata loads (including slotEidUb & a2ScAll) in a SINGLE MTE2 batch
+    // (eliminates the second serial HBM latency round-trip on all 48 layers!).
     AscendC::DataCopy(numActUb, numActG, 8);
     AscendC::DataCopy(tokMapAll, tokMapG, T * RAW_MOE_MAP_STRIDE);
+    AscendC::DataCopy(slotEidUb, eidG, preload_n_al);
+    AscendC::DataCopy(a2ScAll, a2ScG, preload_slots * 16);
     AscendC::DataCopyExtParams cpW{1, static_cast<uint32_t>(T * top_k * 4), 0, 0, 0};
     AscendC::DataCopyPadExtParams<float> padF32{false, 0, 0, 0};
     AscendC::DataCopyPad(topkWAll, topkWG, cpW, padF32);
@@ -739,10 +765,19 @@ __aicore__ inline void run_raw_moe_dequant_reduce(
     }
     AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID5);
 
-    for (int32_t j = 0; j < TILE_H; ++j) {
-        gatherOff.SetValue(j, static_cast<uint32_t>(j * 16 * 4));
+    // 8x fewer scalar UB stores for gatherOff: init first 64 entries on S-pipe,
+    // then generate remaining chunks via V-pipe Adds (overlapped with MTE2 metadata loads!).
+    auto gatherOffI32 = gatherOff.ReinterpretCast<int32_t>();
+    constexpr int32_t G_SEED = (TILE_H < 64) ? TILE_H : 64;
+    for (int32_t j = 0; j < G_SEED; ++j) {
+        gatherOffI32.SetValue(j, j * 64);
     }
     AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID6);
+    AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID6);
+    for (int32_t off_g = G_SEED; off_g < TILE_H; off_g += G_SEED) {
+        AscendC::Adds(gatherOffI32[off_g], gatherOffI32[0], off_g * 64, G_SEED);
+    }
+    AscendC::PipeBarrier<PIPE_V>();
 
     if (use_sh) {
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID5);
@@ -751,11 +786,10 @@ __aicore__ inline void run_raw_moe_dequant_reduce(
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
     }
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID5);
-    AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID6);
 
     int32_t num_active = numActUb.GetValue(0);
     if (num_active > RAW_MOE_MAX_SLOTS) num_active = RAW_MOE_MAX_SLOTS;
-    if (num_active > 0) {
+    if (num_active > preload_slots) {
         int32_t n_al = (num_active + 7) & ~7;
         AscendC::DataCopy(slotEidUb, eidG, n_al);
         AscendC::DataCopy(a2ScAll, a2ScG, num_active * 16);
@@ -948,7 +982,7 @@ extern "C" __global__ __aicore__ void raw_910c_aiv_moe_dequant_reduce_shared(
     int32_t has_shared)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-    if (T >= 16 && (H & 511) == 0) {
+    if (T >= 8 && (H & 511) == 0) {
         run_raw_moe_dequant_reduce<512>(
             num_act_gm, slot_eid_gm, a2_sc_gm, tok_map_gm, topk_w_gm,
             w2_sc_gm, c2_i32_gm, shared_partial_gm, shared_gate_gm, out_gm,
