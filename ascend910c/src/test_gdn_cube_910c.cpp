@@ -87,7 +87,7 @@ struct GdnTestCtx {
         d_ssm_c = dalloc_zero(static_cast<size_t>(MAX_SEQS) * NV * D * D * 4);
         d_al    = dalloc_zero(NV * 4);
         d_dt    = dalloc_zero(NV * 4);
-        d_nw    = dalloc_zero(D * 2);
+        d_nw    = dalloc_zero(D * 4);
         d_yr    = dalloc_zero(static_cast<size_t>(MAX_T) * NV * D * 2);
         d_out_a = dalloc_zero(static_cast<size_t>(MAX_T) * NV * D * 2);
         d_out_c = dalloc_zero(static_cast<size_t>(MAX_T) * NV * D * 2);
@@ -114,9 +114,9 @@ struct GdnTestCtx {
         acl_check_ok(aclrtMemcpy(d_al, hal.size() * 4, hal.data(), hal.size() * 4, ACL_MEMCPY_HOST_TO_DEVICE), "H2D al");
         acl_check_ok(aclrtMemcpy(d_dt, hdt.size() * 4, hdt.data(), hdt.size() * 4, ACL_MEMCPY_HOST_TO_DEVICE), "H2D dt");
 
-        std::vector<uint16_t> hnw(D);
-        for (auto& x : hnw) x = f2bf(0.8f + 0.4f * rnd());
-        acl_check_ok(aclrtMemcpy(d_nw, hnw.size() * 2, hnw.data(), hnw.size() * 2, ACL_MEMCPY_HOST_TO_DEVICE), "H2D nw");
+        std::vector<float> hnw(D);
+        for (auto& x : hnw) x = 0.8f + 0.4f * rnd();
+        acl_check_ok(aclrtMemcpy(d_nw, hnw.size() * 4, hnw.data(), hnw.size() * 4, ACL_MEMCPY_HOST_TO_DEVICE), "H2D nw");
 
         h_ssm_init.resize(static_cast<size_t>(MAX_SEQS) * NV * D * D);
         for (auto& x : h_ssm_init) x = rnd() * 0.25f;

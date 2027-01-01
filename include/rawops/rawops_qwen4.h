@@ -298,6 +298,9 @@ typedef struct rawops_q4_gdn_decode_fused_desc_t {
 //          proj_dim >= conv_dim + n_v * 128 + 2 * n_v, proj_dim <= INT32_MAX / 2, (proj_dim & 15) == 0,
 //          max_aic >= 0 (0 defaults to 24; > 24 clamps to 24), max_aiv >= 0, flags == 0.
 //        - ws must be 64-byte aligned with ws_bytes >= grid * 384 KiB (returns -2 if too small).
+//        - Preconditions: qsl_i32[0..num_seqs] is monotonically non-decreasing with qsl_i32[0] == 0
+//          and qsl_i32[num_seqs] == num_rows; all non-empty sequences (qsl_i32[s+1] > qsl_i32[s])
+//          must have valid, mutually distinct req_slots_i32[s] (no two sequences sharing a state slot).
 typedef struct rawops_q4_gdn_prefill_cube_desc_t {
     uint32_t    struct_size;
     uint32_t    flags;
@@ -306,7 +309,7 @@ typedef struct rawops_q4_gdn_prefill_cube_desc_t {
     void*       ssm_states;    // [state_slots, n_v, 128, 128] FP32
     const void* a_log;         // [n_v] FP32
     const void* dt_bias;       // [n_v] FP32
-    const void* norm_w;        // [128] BF16
+    const void* norm_w;        // [128] FP32
     void*       y_raw;         // [num_rows, n_v * 128] BF16 scratch
     void*       out_bf16;      // [num_rows, n_v * 128] BF16 output
     const void* qsl_i32;       // [num_seqs + 1] I32
