@@ -1,4 +1,4 @@
-// Exact C++23 binary mirror of XEngine's `crates/xe-wire/src/lib.rs` (Protocol v8).
+// Exact C++23 binary mirror of XEngine's `crates/xe-wire/src/lib.rs` (Protocol v8 & v9).
 // Zero Python, zero PyTorch, zero Rust FFI — direct POSIX SHM mmap + C++23 atomics.
 // Every struct size, field offset, and the 64-bit FNV-1a layout hash are verified
 // with compile-time static_asserts and runtime superblock validation.
@@ -18,7 +18,9 @@
 namespace xe_wire {
 
 constexpr uint64_t XENGINE_SHM_MAGIC               = 0x58454E47494E4531ull;
-constexpr uint32_t XENGINE_PROTOCOL_VERSION        = 8u;
+constexpr uint32_t XENGINE_PROTOCOL_VERSION_V8     = 8u;
+constexpr uint32_t XENGINE_PROTOCOL_VERSION_V9     = 9u;
+constexpr uint32_t XENGINE_PROTOCOL_VERSION        = XENGINE_PROTOCOL_VERSION_V9;
 constexpr size_t   MAX_WORKERS                     = 16;
 constexpr size_t   SHM_SUPERBLOCK_REGION_BYTES     = 4096;
 constexpr size_t   SUPERBLOCK_ABORT_OFFSET         = 128;
@@ -39,6 +41,19 @@ constexpr uint32_t STEP_FLAG_PENALTY               = 1u << 4;
 constexpr uint32_t STEP_FLAG_LOGIT_MASK            = 1u << 5;
 constexpr uint32_t STEP_FLAG_MULTIMODAL            = 1u << 6;
 
+constexpr int32_t  KV_TRANSFER_DIR_D2H             = 0;
+constexpr int32_t  KV_TRANSFER_DIR_H2D             = 1;
+constexpr int32_t  KV_TRANSFER_DIR_L2_PUT          = 2;
+constexpr int32_t  KV_TRANSFER_DIR_L2_PULL         = 3;
+constexpr int32_t  KV_TRANSFER_DIR_SLOT_D2H        = 4;
+constexpr int32_t  KV_TRANSFER_DIR_SLOT_H2D        = 5;
+
+constexpr int32_t  KV_TRANSFER_STATUS_OK                = 0;
+constexpr int32_t  KV_TRANSFER_STATUS_IO_ERROR          = 1;
+constexpr int32_t  KV_TRANSFER_STATUS_CHECKSUM_MISMATCH = 2;
+constexpr int32_t  KV_TRANSFER_STATUS_SLOT_MISMATCH     = 3;
+constexpr int32_t  KV_TRANSFER_STATUS_NOT_SUPPORTED     = 4;
+
 constexpr size_t   MM_MANIFEST_PATH_BYTES          = 512;
 constexpr size_t   MAX_LOGIT_MASK_VOCAB            = 262144;
 constexpr size_t   LOGIT_MASK_WORDS                = MAX_LOGIT_MASK_VOCAB / 32;
@@ -52,6 +67,8 @@ enum StepOpcode : uint32_t {
     OPCODE_KV_TRANSFER           = 4u,
     OPCODE_ENCODE_MULTIMODAL     = 5u,
     OPCODE_UPDATE_EP_REPLICAS    = 6u,
+    OPCODE_SLEEP                 = 7u,
+    OPCODE_WAKE                  = 8u,
     OPCODE_SHUTDOWN              = 99u,
 };
 
@@ -180,6 +197,7 @@ struct StepPlanLayout {
     size_t logit_mask_row_flags_offset;
     size_t logit_mask_bits_offset;
     size_t mm_manifest_path_offset;
+    size_t admission_ids_offset;
 
     static StepPlanLayout compute(const ShmSuperblock& sb) {
         size_t max_t   = sb.max_step_tokens;
@@ -212,16 +230,30 @@ struct StepPlanLayout {
         l.penalty_reset_mask_offset = c;      c = align_up(c + max_b, VEC_ALIGN);
         l.logit_mask_row_flags_offset = c;    c = align_up(c + max_b, VEC_ALIGN);
         l.logit_mask_bits_offset = c;         c = align_up(c + max_b * LOGIT_MASK_WORDS * 4, VEC_ALIGN);
-        l.mm_manifest_path_offset = c;        c = align_up(c + MM_MANIFEST_PATH_BYTES, PAGE_ALIGN);
+        l.mm_manifest_path_offset = c;
+        if (sb.protocol_version >= XENGINE_PROTOCOL_VERSION_V9) {
+            l.admission_ids_offset = align_up(c + MM_MANIFEST_PATH_BYTES, VEC_ALIGN);
+            c = align_up(l.admission_ids_offset + max_b * 8, PAGE_ALIGN);
+        } else {
+            l.admission_ids_offset = 0;
+            c = align_up(c + MM_MANIFEST_PATH_BYTES, PAGE_ALIGN);
+        }
         l.total_slot_bytes = c;
         return l;
     }
 
-    uint64_t layout_hash(size_t result_slot_stride) const {
+    uint64_t layout_hash(uint32_t proto_ver, size_t result_slot_stride) const {
         constexpr uint64_t FNV_BASIS = 0xcbf29ce484222325ull;
         constexpr uint64_t FNV_PRIME = 0x00000100000001b3ull;
-        const uint64_t words[] = {
-            XENGINE_PROTOCOL_VERSION,
+        auto fnv_word = [](uint64_t h, uint64_t w) -> uint64_t {
+            for (int b = 0; b < 8; ++b) {
+                h ^= ((w >> (b * 8)) & 0xffu);
+                h *= FNV_PRIME;
+            }
+            return h;
+        };
+        const uint64_t common_words[] = {
+            proto_ver,
             sizeof(ShmSuperblock),
             sizeof(WorkerSlotState),
             sizeof(StepHeader),
@@ -279,15 +311,13 @@ struct StepPlanLayout {
             logit_mask_row_flags_offset,
             logit_mask_bits_offset,
             mm_manifest_path_offset,
-            result_slot_stride,
         };
         uint64_t h = FNV_BASIS;
-        for (uint64_t w : words) {
-            for (int b = 0; b < 8; ++b) {
-                h ^= ((w >> (b * 8)) & 0xffu);
-                h *= FNV_PRIME;
-            }
+        for (uint64_t w : common_words) h = fnv_word(h, w);
+        if (proto_ver >= XENGINE_PROTOCOL_VERSION_V9) {
+            h = fnv_word(h, admission_ids_offset);
         }
+        h = fnv_word(h, result_slot_stride);
         return h;
     }
 };
@@ -337,15 +367,17 @@ struct ShmClient {
             return false;
         }
         std::memcpy(&sb, prefix, sizeof(sb));
-        if (sb.magic != XENGINE_SHM_MAGIC || sb.protocol_version != XENGINE_PROTOCOL_VERSION) {
-            std::fprintf(stderr, "[xe_wire] magic/version mismatch: magic=0x%llx ver=%u\n",
+        const bool ver_ok = (sb.protocol_version == XENGINE_PROTOCOL_VERSION_V8 ||
+                             sb.protocol_version == XENGINE_PROTOCOL_VERSION_V9);
+        if (sb.magic != XENGINE_SHM_MAGIC || !ver_ok) {
+            std::fprintf(stderr, "[xe_wire] magic/version mismatch: magic=0x%llx ver=%u (supported: 8, 9)\n",
                          static_cast<unsigned long long>(sb.magic), sb.protocol_version);
             ::close(fd);
             return false;
         }
         layout = StepPlanLayout::compute(sb);
         size_t exp_res_stride = align_up(sizeof(StepResultHeader) + sb.max_seqs * sizeof(SeqStepOutput), PAGE_ALIGN);
-        uint64_t exp_hash = layout.layout_hash(exp_res_stride);
+        uint64_t exp_hash = layout.layout_hash(sb.protocol_version, exp_res_stride);
         if (sb.plan_slot_stride != layout.total_slot_bytes ||
             sb.result_slot_stride != exp_res_stride ||
             sb.layout_hash != exp_hash) {
@@ -492,6 +524,13 @@ struct ShmClient {
 
     const uint32_t* plan_logit_mask_bits(uint64_t step_id) const {
         return reinterpret_cast<const uint32_t*>(plan_slot_base(step_id) + layout.logit_mask_bits_offset);
+    }
+
+    const uint64_t* plan_admission_ids(uint64_t step_id) const {
+        if (sb.protocol_version < XENGINE_PROTOCOL_VERSION_V9 || layout.admission_ids_offset == 0) {
+            return nullptr;
+        }
+        return reinterpret_cast<const uint64_t*>(plan_slot_base(step_id) + layout.admission_ids_offset);
     }
 
     void write_step_result(

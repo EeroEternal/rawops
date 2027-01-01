@@ -1,17 +1,17 @@
 # Native Zero-Python Ascend Worker (`ftlc` + `rawops`)
 
-A zero-Python, zero-PyTorch, zero-`aclnn`, zero-HCCL native Ascend 910C inference worker compiled by `ftlc` (`~105 ms` build, `~303 KiB` binary) that plugs directly into an unmodified Rust `xe-server` (`xe-wire` v8 POSIX SHM + Linux `eventfd`).
+A zero-Python, zero-PyTorch, zero-`aclnn`, zero-HCCL native Ascend 910C inference worker compiled by `ftlc` (`~105 ms` build, `~303 KiB` binary) that plugs directly into an unmodified Rust `xe-server` (`xe-wire` v8 / v9 POSIX SHM + Linux `eventfd`, compatible with both XEngine v1.7.10 and v1.8.0).
 
 ## Architecture
 
 ```text
-Rust xe-server (run / serve)
-   │  xe-wire v8 POSIX SHM + eventfd
+Rust xe-server (run / serve, v1.7.10 xe-wire v8 & v1.8.0 xe-wire v9)
+   │  xe-wire v8/v9 POSIX SHM + eventfd
    ▼
 8 × xe_ascend_worker (C++23 compiled by ftlc -O3 -fdlopen)
    ├── host/safetensors.hpp     mmap direct H2D weight loader + on-NPU NZ / W8A8 packer
    ├── host/qwen4_engine.hpp    48-layer Qwen4 (36 GDN + 12 QSA + Layer-1 PLE + 512-E MoE W8A8)
-   ├── host/xe_wire.hpp         xe-wire v8 SHM client & sampling/penalty/logit-mask accessors
+   ├── host/xe_wire.hpp         xe-wire v8/v9 SHM client & sampling/penalty/logit-mask accessors
    └── host/ascend_dl.hpp       dlopen("libascendcl.so") + dlopen("librawops_qwen4_910c.so")
          ├── HCCS P2P AllReduce via aclrtIpcMemGetExportKey / ImportByKey (zero HCCL)
          ├── Per-bucket short & tiered long-context Decode ACLGraphs

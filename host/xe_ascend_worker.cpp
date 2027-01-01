@@ -689,9 +689,32 @@ int main(int argc, char** argv) {
             break;
         }
 
-        if (hdr.opcode == OPCODE_EMPTY) {
+        if (hdr.opcode == OPCODE_EMPTY || hdr.opcode == OPCODE_SLEEP || hdr.opcode == OPCODE_WAKE) {
             if (args.rank == 0) {
                 shm.write_step_result(current_step, 1, 0, 0, nullptr);
+            }
+            shm.write_worker_state(
+                static_cast<uint32_t>(args.rank), current_step, WORKER_STATUS_READY, 0,
+                910, free_vram_mb, total_vram_mb, -1,
+                active_kv_pages, 0);
+            eventfd_signal(args.done_fd, 1);
+            continue;
+        }
+
+        if (hdr.opcode == OPCODE_KV_TRANSFER) {
+            if (args.rank == 0) {
+                uint32_t nops = hdr.num_seqs;
+                if (nops > shm.sb.max_seqs) nops = shm.sb.max_seqs;
+                for (uint32_t i = 0; i < nops; ++i) {
+                    SeqStepOutput& o = outputs[i];
+                    o.req_slot = i;
+                    o.num_accepted = 0;
+                    o.accepted_tokens[0] = KV_TRANSFER_STATUS_NOT_SUPPORTED;
+                    for (int k = 1; k < 8; ++k) o.accepted_tokens[k] = -1;
+                    for (int k = 0; k < 8; ++k) o.next_draft_tokens[k] = -1;
+                    for (int k = 0; k < 8; ++k) o.accepted_logprobs_bits[k] = 0u;
+                }
+                shm.write_step_result(current_step, 1, 0, nops, nops > 0 ? outputs.data() : nullptr);
             }
             shm.write_worker_state(
                 static_cast<uint32_t>(args.rank), current_step, WORKER_STATUS_READY, 0,
