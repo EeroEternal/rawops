@@ -215,6 +215,8 @@ typedef struct rawops_q4_ple_conv_desc_t {
 } rawops_q4_ple_conv_desc_t;
 
 // 14. GDN causal conv1d
+#define RAWOPS_Q4_GDN_RING4 (1u << 0)
+
 typedef struct rawops_q4_gdn_conv_desc_t {
     uint32_t    struct_size;
     uint32_t    flags;
@@ -261,6 +263,32 @@ typedef struct rawops_q4_gdn_rec_desc_t {
     int32_t     v_splits;      // 1 = fused single-kernel, 2/4/8 = 48-core pure AIV_ONLY Dv-split
     int32_t     max_aiv;
 } rawops_q4_gdn_rec_desc_t;
+
+// 15b. Fused GDN Decode (pure AIV_ONLY, Ring4 conv_states):
+//      causal conv1d + SiLU + Q/K L2 norm + decay/beta + 128x128 delta recurrence + gated RMSNorm
+//      in ONE single AIV kernel (zero conv_out HBM round-trip, overlapped S load/store).
+typedef struct rawops_q4_gdn_decode_fused_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* qkvzba;
+    const void* conv_w;
+    void*       conv_states;   // [state_slots, 4, conv_dim] BF16 (Ring4 indexed by pos & 3)
+    void*       ssm_states;    // [state_slots, n_v, 128, 128] FP32
+    const void* a_log;
+    const void* dt_bias;
+    const void* norm_w;
+    void*       out_bf16;
+    const void* req_slots_i32;
+    const void* positions_i32;
+    int32_t     num_seqs;
+    int32_t     n_k;
+    int32_t     n_v;
+    int32_t     conv_dim;
+    int32_t     proj_dim;
+    float       eps;
+    int32_t     gate_is_sigmoid;
+    int32_t     max_aiv;
+} rawops_q4_gdn_decode_fused_desc_t;
 
 // 16. QSA prologue: Q/K/idx_q norm + partial NeoX RoPE(64) + KV scatter + Block-4 idx_k compress
 typedef struct rawops_q4_qsa_prologue_desc_t {
@@ -421,6 +449,7 @@ int32_t rawops_q4_ple_gate_norm(const rawops_q4_ple_gate_norm_desc_t* desc, void
 int32_t rawops_q4_ple_dilated_conv1d_add(const rawops_q4_ple_conv_desc_t* desc, void* stream);
 int32_t rawops_q4_gdn_conv1d(const rawops_q4_gdn_conv_desc_t* desc, void* stream);
 int32_t rawops_q4_gdn_recurrence(const rawops_q4_gdn_rec_desc_t* desc, void* stream);
+int32_t rawops_q4_gdn_decode_fused(const rawops_q4_gdn_decode_fused_desc_t* desc, void* stream);
 int32_t rawops_q4_qsa_prologue(const rawops_q4_qsa_prologue_desc_t* desc, void* stream);
 int32_t rawops_q4_qsa_paged_gqa(const rawops_q4_qsa_gqa_desc_t* desc, void* stream);
 int32_t rawops_q4_router_topk_shared(const rawops_q4_router_desc_t* desc, void* stream);

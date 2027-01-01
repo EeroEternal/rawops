@@ -171,6 +171,9 @@ int32_t rawops_910c_bf16_gemm_ex(
                 if (N <= 768) {
                     ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x32_k1280_nz_nt)(
                         rawops_grid(M, N, 16, 32, cap), st, a_mut, b_mut, c, M, N, K);
+                } else if (N > 4096 && K <= 320) {
+                    ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x448_k320_nz_nt)(
+                        rawops_grid(M, N, 16, 448, cap), st, a_mut, b_mut, c, M, N, K);
                 } else if (N > 2688 && K <= 384) {
                     ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x224_k384_nz_nt)(
                         rawops_grid(M, N, 16, 224, cap), st, a_mut, b_mut, c, M, N, K);

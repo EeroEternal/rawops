@@ -301,6 +301,7 @@ public:
     int32_t max_idx_blocks = 512;
     float   sm_scale = 0.0625f;
     bool    disable_sparse_indexer = false;
+    bool    enable_gdn_fused = true;
 
     uint32_t free_vram_mb = 28000;
     uint32_t total_vram_mb = 65536;
@@ -925,6 +926,9 @@ public:
         if (const char* dsi = std::getenv("XENGINE_QWEN4_DISABLE_SPARSE_INDEXER"); dsi && std::atoi(dsi) != 0) {
             disable_sparse_indexer = true;
         }
+        if (const char* gf = std::getenv("XENGINE_RAWOPS_GDN_FUSED"); gf && std::atoi(gf) == 0) {
+            enable_gdn_fused = false;
+        }
 
         if (page_block_tokens != 16) {
             std::fprintf(stderr, "[qwen4_engine] FATAL requires page_block_tokens=16 (got %d)\n", page_block_tokens);
@@ -970,6 +974,7 @@ public:
                          rank, lib_path);
             return false;
         }
+        if (!ops.q4_gdn_decode_fused) enable_gdn_fused = false;
 
         // 1. Multi-process HCCS P2P IPC bootstrap (zero HCCL!)
         p2p_buf       = dalloc(RAWOPS_P2P_BUF_BYTES, true);
@@ -1235,7 +1240,8 @@ public:
         // GDN states
         gdn_conv_states.resize(num_gdn_layers);
         gdn_ssm_states.resize(num_gdn_layers);
-        size_t gc_bytes = static_cast<size_t>(state_slots) * 3 * gdn_conv_dim * 2;
+        size_t gdn_conv_slots = enable_gdn_fused ? 4u : 3u;
+        size_t gc_bytes = static_cast<size_t>(state_slots) * gdn_conv_slots * gdn_conv_dim * 2;
         size_t gs_bytes = static_cast<size_t>(state_slots) * n_v_local * 128 * 128 * 4;
         for (int32_t l = 0; l < num_gdn_layers; ++l) {
             gdn_conv_states[l] = dalloc(gc_bytes, true);
@@ -1360,8 +1366,9 @@ public:
             size_t s_off = static_cast<size_t>(dummy_slot) * n_v_local * 128 * 128 * 4;
             size_t s_sz  = static_cast<size_t>(n_v_local) * 128 * 128 * 4;
             rt.aclrtMemset(q4_byte_off(gdn_ssm_states[l], s_off), s_sz, 0, s_sz);
-            size_t c_off = static_cast<size_t>(dummy_slot) * 3 * gdn_conv_dim * 2;
-            size_t c_sz  = static_cast<size_t>(3) * gdn_conv_dim * 2;
+            size_t gdn_conv_slots = enable_gdn_fused ? 4u : 3u;
+            size_t c_off = static_cast<size_t>(dummy_slot) * gdn_conv_slots * gdn_conv_dim * 2;
+            size_t c_sz  = gdn_conv_slots * gdn_conv_dim * 2;
             rt.aclrtMemset(q4_byte_off(gdn_conv_states[l], c_off), c_sz, 0, c_sz);
         }
         for (int32_t l = 0; l < num_qsa_layers; ++l) {
@@ -1641,16 +1648,18 @@ public:
                 cd.max_aiv = static_cast<int32_t>(info.aiv_cores);
                 ops.q4_ple_dilated_conv1d_add(&cd, stream);
 
-                rawops_q4_grouped_rmsnorm_desc_t nd{};
-                nd.struct_size = sizeof(nd);
-                nd.x = hyper_buf;
-                nd.w = lyr.attn_hc.norm_w;
-                nd.out = hc_norm_buf;
-                nd.num_rows = rows;
-                nd.H = H;
-                nd.eps = cfg.rms_norm_eps;
-                nd.max_aiv = static_cast<int32_t>(info.aiv_cores);
-                ops.q4_grouped_rmsnorm(&nd, stream);
+                {
+                    rawops_q4_grouped_rmsnorm_desc_t nd{};
+                    nd.struct_size = sizeof(nd);
+                    nd.x = hyper_buf;
+                    nd.w = lyr.attn_hc.norm_w;
+                    nd.out = hc_norm_buf;
+                    nd.num_rows = rows;
+                    nd.H = H;
+                    nd.eps = cfg.rms_norm_eps;
+                    nd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                    ops.q4_grouped_rmsnorm(&nd, stream);
+                }
             }
 
             // ---- Attention / GDN Sublayer ----
@@ -1748,48 +1757,73 @@ public:
                 int32_t gl = gdn.gdn_idx;
                 emit_gemm_nz_nt(hc_mixed_buf, gdn.w_qkvzba_nz, qkv_proj_buf, rows, gdn_proj_dim_pad, H);
 
-                rawops_q4_gdn_conv_desc_t gcd{};
-                gcd.struct_size = sizeof(gcd);
-                gcd.qkvzba = qkv_proj_buf;
-                gcd.conv_w = gdn.conv_w;
-                gcd.conv_states = gdn_conv_states[gl];
-                gcd.out_bf16 = gdn_conv_out_buf;
-                gcd.qsl_i32 = qsl_ptr;
-                gcd.req_slots_i32 = req_slots_npu;
-                gcd.positions_i32 = positions_npu;
-                gcd.num_seqs = num_seqs;
-                gcd.num_rows = rows;
-                gcd.conv_dim = gdn_conv_dim;
-                gcd.proj_dim = gdn_proj_dim_pad;
-                gcd.is_decode = is_decode ? 1 : 0;
-                gcd.max_aiv = static_cast<int32_t>(info.aiv_cores);
-                ops.q4_gdn_conv1d(&gcd, stream);
+                if (is_decode && enable_gdn_fused) {
+                    rawops_q4_gdn_decode_fused_desc_t fd{};
+                    fd.struct_size = sizeof(fd);
+                    fd.qkvzba = qkv_proj_buf;
+                    fd.conv_w = gdn.conv_w;
+                    fd.conv_states = gdn_conv_states[gl];
+                    fd.ssm_states = gdn_ssm_states[gl];
+                    fd.a_log = gdn.a_log;
+                    fd.dt_bias = gdn.dt_bias;
+                    fd.norm_w = gdn.norm_w;
+                    fd.out_bf16 = gdn_out_buf;
+                    fd.req_slots_i32 = req_slots_npu;
+                    fd.positions_i32 = positions_npu;
+                    fd.num_seqs = num_seqs;
+                    fd.n_k = n_k_local;
+                    fd.n_v = n_v_local;
+                    fd.conv_dim = gdn_conv_dim;
+                    fd.proj_dim = gdn_proj_dim_pad;
+                    fd.eps = cfg.rms_norm_eps;
+                    fd.gate_is_sigmoid = cfg.gate_is_sigmoid ? 1 : 0;
+                    fd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                    ops.q4_gdn_decode_fused(&fd, stream);
+                } else {
+                    rawops_q4_gdn_conv_desc_t gcd{};
+                    gcd.struct_size = sizeof(gcd);
+                    gcd.flags = enable_gdn_fused ? RAWOPS_Q4_GDN_RING4 : 0u;
+                    gcd.qkvzba = qkv_proj_buf;
+                    gcd.conv_w = gdn.conv_w;
+                    gcd.conv_states = gdn_conv_states[gl];
+                    gcd.out_bf16 = gdn_conv_out_buf;
+                    gcd.qsl_i32 = qsl_ptr;
+                    gcd.req_slots_i32 = req_slots_npu;
+                    gcd.positions_i32 = positions_npu;
+                    gcd.num_seqs = num_seqs;
+                    gcd.num_rows = rows;
+                    gcd.conv_dim = gdn_conv_dim;
+                    gcd.proj_dim = gdn_proj_dim_pad;
+                    gcd.is_decode = is_decode ? 1 : 0;
+                    gcd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                    ops.q4_gdn_conv1d(&gcd, stream);
 
-                rawops_q4_gdn_rec_desc_t grd{};
-                grd.struct_size = sizeof(grd);
-                grd.qkv_conv = gdn_conv_out_buf;
-                grd.qkvzba = qkv_proj_buf;
-                grd.ssm_states = gdn_ssm_states[gl];
-                grd.a_log = gdn.a_log;
-                grd.dt_bias = gdn.dt_bias;
-                grd.norm_w = gdn.norm_w;
-                grd.out_bf16 = gdn_out_buf;
-                grd.qsl_i32 = qsl_ptr;
-                grd.req_slots_i32 = req_slots_npu;
-                grd.positions_i32 = positions_npu;
-                grd.y_raw = gdn_y_raw_buf;
-                grd.num_seqs = num_seqs;
-                grd.num_rows = rows;
-                grd.n_k = n_k_local;
-                grd.n_v = n_v_local;
-                grd.conv_dim = gdn_conv_dim;
-                grd.proj_dim = gdn_proj_dim_pad;
-                grd.eps = cfg.rms_norm_eps;
-                grd.gate_is_sigmoid = cfg.gate_is_sigmoid ? 1 : 0;
-                grd.is_decode = is_decode ? 1 : 0;
-                grd.v_splits = choose_gdn_v_splits(num_seqs, is_decode);
-                grd.max_aiv = static_cast<int32_t>(info.aiv_cores);
-                ops.q4_gdn_recurrence(&grd, stream);
+                    rawops_q4_gdn_rec_desc_t grd{};
+                    grd.struct_size = sizeof(grd);
+                    grd.qkv_conv = gdn_conv_out_buf;
+                    grd.qkvzba = qkv_proj_buf;
+                    grd.ssm_states = gdn_ssm_states[gl];
+                    grd.a_log = gdn.a_log;
+                    grd.dt_bias = gdn.dt_bias;
+                    grd.norm_w = gdn.norm_w;
+                    grd.out_bf16 = gdn_out_buf;
+                    grd.qsl_i32 = qsl_ptr;
+                    grd.req_slots_i32 = req_slots_npu;
+                    grd.positions_i32 = positions_npu;
+                    grd.y_raw = gdn_y_raw_buf;
+                    grd.num_seqs = num_seqs;
+                    grd.num_rows = rows;
+                    grd.n_k = n_k_local;
+                    grd.n_v = n_v_local;
+                    grd.conv_dim = gdn_conv_dim;
+                    grd.proj_dim = gdn_proj_dim_pad;
+                    grd.eps = cfg.rms_norm_eps;
+                    grd.gate_is_sigmoid = cfg.gate_is_sigmoid ? 1 : 0;
+                    grd.is_decode = is_decode ? 1 : 0;
+                    grd.v_splits = choose_gdn_v_splits(num_seqs, is_decode);
+                    grd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                    ops.q4_gdn_recurrence(&grd, stream);
+                }
 
                 emit_gemm_nz_nt(gdn_out_buf, gdn.w_out_nz, attn_partial_buf, rows, H, n_v_local * cfg.linear_value_head_dim);
             }
