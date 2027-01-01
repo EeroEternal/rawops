@@ -576,8 +576,9 @@ public:
             down_rows = q4_align(down_rows, 32);
         }
         hc.down_n = down_rows;
-        // w_down uses transpose_to_kn=0 so it works with BOTH rawops_hc_down_act and trans_b=1 GEMM
-        hc.w_down_nz = upload_bf16_as_nz(w_down.data(), down_rows, hc_h, 0);
+        // w_down uses transpose_to_kn=1 (physical [N/16, K/16, 16, 16], trans_b=0) so Split-K2
+        // issues 2x 40KB contiguous HBM bursts instead of 80x 1KB strided fragments!
+        hc.w_down_nz = upload_bf16_as_nz(w_down.data(), down_rows, hc_h, 1);
 
         std::vector<uint16_t> w_up;
         if (!repo.read_bf16_slice0(prefix + "input_mix_weight_up.weight", 0, -1, w_up)) std::exit(2);
@@ -1417,6 +1418,7 @@ public:
         if (rows <= 48 && hc.down_n <= 384 && (hc.down_n / 32) * 2 <= static_cast<int32_t>(info.aic_cores)) {
             rawops_hc_down_desc_t hd{};
             hd.struct_size = sizeof(hd);
+            hd.flags = RAWOPS_HC_DOWN_B_NT;
             hd.a = h_norm;
             hd.b_nz_t = hc.w_down_nz;
             hd.low_out = hc_low_buf;
@@ -1431,7 +1433,7 @@ public:
         } else {
             rawops_gemm_bf16_desc_t gd{};
             gd.struct_size = sizeof(gd);
-            gd.flags = RAWOPS_GEMM_TRANS_B | RAWOPS_GEMM_B_IS_NZ;
+            gd.flags = RAWOPS_GEMM_B_IS_NZ;
             gd.a = h_norm;
             gd.b = hc.w_down_nz;
             gd.c = hc_down_buf;

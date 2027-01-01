@@ -44,6 +44,9 @@
 #include "aclrtlaunch_raw_910c_cube_splitk2_16x32_k1280_nz_t.h"
 #include "aclrtlaunch_raw_910c_cube_splitk2_32x32_k1280_nz_t.h"
 #include "aclrtlaunch_raw_910c_cube_splitk2_48x32_k1280_nz_t.h"
+#include "aclrtlaunch_raw_910c_cube_splitk2_16x32_k1280_nz_nt.h"
+#include "aclrtlaunch_raw_910c_cube_splitk2_32x32_k1280_nz_nt.h"
+#include "aclrtlaunch_raw_910c_cube_splitk2_48x32_k1280_nz_nt.h"
 #include "aclrtlaunch_raw_910c_aiv_splitk2_reduce_bf16.h"
 #include "aclrtlaunch_raw_910c_aiv_splitk2_hc_down_act.h"
 #include "aclrtlaunch_raw_910c_aiv_moe_route_quant_zz.h"
@@ -499,6 +502,35 @@ int32_t rawops_gemm_bf16(const rawops_gemm_bf16_desc_t* d, void* stream) {
 
 int32_t rawops_hc_down_act(const rawops_hc_down_desc_t* d, void* stream) {
     if (!d || d->struct_size < sizeof(rawops_hc_down_desc_t)) return -1;
+    if ((d->flags & RAWOPS_HC_DOWN_B_NT) != 0) {
+        if (!d->a || !d->b_nz_t || !d->low_out) return -1;
+        if (d->M <= 0 || d->M > 48 || d->N <= 0 || d->N > 384 || d->K < 64 || d->K > 65535) return -1;
+        if ((d->N & 31) != 0 || (d->K & 31) != 0 || (d->hc_low & 15) != 0 ||
+            d->hc_low <= 0 || d->hc_low > d->N) return -1;
+        int32_t cap = (d->max_aic > 0) ? d->max_aic : 24;
+        int32_t grid = (d->N / 32) * 2;
+        if (grid > cap) return -1;
+        void* ws_ptr = rawops_get_scratch(d->ws);
+        if (!ws_ptr) return -1;
+        void* a_mut = const_cast<void*>(d->a);
+        void* b_mut = const_cast<void*>(d->b_nz_t);
+        auto st = reinterpret_cast<aclrtStream>(stream);
+        if (d->M <= 16) {
+            ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk2_16x32_k1280_nz_nt)(
+                static_cast<uint32_t>(grid), st, a_mut, b_mut, ws_ptr, d->M, d->N, d->K);
+        } else if (d->M <= 32) {
+            ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk2_32x32_k1280_nz_nt)(
+                static_cast<uint32_t>(grid), st, a_mut, b_mut, ws_ptr, d->M, d->N, d->K);
+        } else {
+            ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk2_48x32_k1280_nz_nt)(
+                static_cast<uint32_t>(grid), st, a_mut, b_mut, ws_ptr, d->M, d->N, d->K);
+        }
+        int32_t aiv_cap = cap * 2;
+        uint32_t aiv_grid = static_cast<uint32_t>(d->M < aiv_cap ? d->M : aiv_cap);
+        ACLRT_LAUNCH_KERNEL(raw_910c_aiv_splitk2_hc_down_act)(
+            aiv_grid, st, ws_ptr, d->low_out, d->inj_out, d->M, d->N, d->hc_low);
+        return 0;
+    }
     return rawops_910c_hc_down_act_bf16(
         d->a, d->b_nz_t, d->low_out, d->inj_out, d->ws,
         d->M, d->N, d->K, d->hc_low, d->max_aic, stream);

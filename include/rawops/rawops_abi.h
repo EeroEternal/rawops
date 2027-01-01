@@ -56,6 +56,10 @@ enum rawops_moe_flags_t {
     RAWOPS_MOE_HAS_SHARED = (1u << 0),
 };
 
+enum rawops_hc_down_flags_t {
+    RAWOPS_HC_DOWN_B_NT = (1u << 0),  // b_nz_t is FRACTAL_NZ [N/16, K/16, 16, 16] (trans_b=0, 40KB bursts)
+};
+
 typedef struct rawops_info_t {
     uint32_t struct_size;
     uint32_t abi_version;
