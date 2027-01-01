@@ -97,6 +97,10 @@ bool test_contracts(aclrtStream st) {
         ok &= check(rawops_q4_ungrouped_rmsnorm(&d, st) == -1, "ungrouped bad flags");
         d.flags = 0u; d.D = 10248;
         ok &= check(rawops_q4_ungrouped_rmsnorm(&d, st) == -1, "ungrouped D>10240");
+        d.D = 16;
+        ok &= check(rawops_q4_ungrouped_rmsnorm(&d, st) == -1, "ungrouped D=16 (<64)");
+        d.D = 80;
+        ok &= check(rawops_q4_ungrouped_rmsnorm(&d, st) == -1, "ungrouped D=80 (not %64)");
         d.D = 2562;
         ok &= check(rawops_q4_ungrouped_rmsnorm(&d, st) == -1, "ungrouped unaligned D");
     }

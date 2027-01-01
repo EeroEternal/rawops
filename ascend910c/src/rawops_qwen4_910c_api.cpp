@@ -176,8 +176,8 @@ int32_t rawops_q4_grouped_rmsnorm(const rawops_q4_grouped_rmsnorm_desc_t* d, voi
 
 int32_t rawops_q4_ungrouped_rmsnorm(const rawops_q4_ungrouped_rmsnorm_desc_t* d, void* stream) {
     if (!d || d->struct_size < sizeof(*d) || d->flags != 0u) return -1;
-    if (d->num_rows < 0 || d->num_rows > (INT32_MAX - 48) || d->D <= 0 || d->D > 10240 ||
-        (d->D & 15) != 0 || d->max_aiv < 0) return -1;
+    if (d->num_rows < 0 || d->num_rows > (INT32_MAX - 48) || d->D < 64 || d->D > 10240 ||
+        (d->D & 63) != 0 || d->max_aiv < 0) return -1;
     if (d->num_rows == 0) return 0;
     if (!d->x || !d->w || !d->out) return -1;
     uint32_t bd = q4_clamp_aiv(d->num_rows, d->max_aiv);

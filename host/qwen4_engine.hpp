@@ -4173,8 +4173,6 @@ public:
         bool is_logit_mask  = ((hdr.flags & STEP_FLAG_LOGIT_MASK) != 0);
         bool need_stochastic = (is_sampling || is_penalty || is_logit_mask) &&
                                (num_sample > 0) && (ops.q4_tp_sample_prep != nullptr);
-        bool is_spec_verify = is_speculative && !is_decode &&
-                              (num_sample == total_tokens) && (total_tokens > num_seqs);
 
         const int32_t* tok_p  = shm.plan_token_ids(hdr.step_id);
         const int32_t* pos_p  = shm.plan_positions(hdr.step_id);
@@ -4183,6 +4181,31 @@ public:
         const int32_t* slen_p = shm.plan_seq_lens(hdr.step_id);
         const int32_t* srow_p = shm.plan_sample_row_indices(hdr.step_id);
         const int32_t* pt_p   = shm.plan_global_kv_page_table(hdr.step_id);
+
+        // Identify multi-sample verify sequences directly from qsl & sample_rows so mixed
+        // prefill+verify steps (--spec-mixed-prefill) also save & roll back recurrent states!
+        bool has_verify_seq = false;
+        if (is_speculative && !is_decode && num_sample > 0) {
+            std::vector<int32_t> seq_sc(static_cast<size_t>(num_seqs), 0);
+            for (int32_t i = 0; i < num_sample; ++i) {
+                int32_t sr = srow_p[i];
+                if (sr < 0 || sr >= total_tokens) continue;
+                // Binary search qsl_p[0..num_seqs] for sequence owning row sr
+                int32_t lo = 0, hi = num_seqs - 1;
+                while (lo <= hi) {
+                    int32_t mid = (lo + hi) >> 1;
+                    if (sr < qsl_p[mid]) hi = mid - 1;
+                    else if (sr >= qsl_p[mid + 1]) lo = mid + 1;
+                    else {
+                        if (++seq_sc[mid] > 1) has_verify_seq = true;
+                        break;
+                    }
+                }
+                if (has_verify_seq) break;
+            }
+        }
+        bool is_spec_verify = has_verify_seq;
+        bool is_pure_verify = has_verify_seq && (num_sample == total_tokens) && (total_tokens > num_seqs);
 
         int32_t max_kv_len = 1;
         for (int32_t s = 0; s < num_seqs; ++s) {
@@ -4193,7 +4216,8 @@ public:
                           (ops.q4_qsa_sparse_idx != nullptr);
 
         // ---- Fast Zero-CPU-Sync Fused Verify + Rollback + MTP-K ACLGraph Path ----
-        if (is_spec_verify && !need_stochastic && !use_dev_tok &&
+        // Only enabled for pure full-sample verify steps (mixed prefill+verify runs eager save+rollback).
+        if (is_pure_verify && !need_stochastic && !use_dev_tok &&
             total_tokens <= 1024 && num_seqs <= mtp_max_batch_size)
         {
             bool sample_is_identity = true;

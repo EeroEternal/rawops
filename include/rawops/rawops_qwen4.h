@@ -561,7 +561,7 @@ typedef struct rawops_q4_tp_sample_prep_desc_t {
 } rawops_q4_tp_sample_prep_desc_t;
 
 // 22. Ungrouped Gemma RMSNorm (for MTP pre_fc_norm_embedding [H] & pre_fc_norm_hidden [4*H])
-//     Contract: flags == 0, 0 <= num_rows <= INT32_MAX - 48, 1 <= D <= 10240, (D & 15) == 0, max_aiv >= 0.
+//     Contract: flags == 0, 0 <= num_rows <= INT32_MAX - 48, 64 <= D <= 10240, (D & 63) == 0, max_aiv >= 0.
 typedef struct rawops_q4_ungrouped_rmsnorm_desc_t {
     uint32_t    struct_size;
     uint32_t    flags;
