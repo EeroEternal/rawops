@@ -183,3 +183,128 @@ extern "C" __global__ __aicore__ void raw_910c_aiv_splitk2_hc_down_act(
         }
     }
 }
+
+// Pure AIV-only: reduces S-way (2 <= S <= 16) Split-K FP32 partials [S, M, N] with 2-slot
+// double-buffered partial streaming + fused HC down activation:
+//   low_out [M, hc_low] = bf16(silu(0.25 * bf16(sum_s p_s)[:hc_low]))
+//   inj_out [M, 4]      = bf16(2.0 * sigmoid(0.25 * bf16(sum_s p_s)[hc_low:hc_low+4]))
+extern "C" __global__ __aicore__ void raw_910c_aiv_splitk_hc_down_act(
+    GM_ADDR ws_fp32_gm,
+    GM_ADDR low_out_gm,
+    GM_ADDR inj_out_gm,
+    int32_t M,
+    int32_t N,
+    int32_t hc_low,
+    int32_t n_splits)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    int32_t bid = static_cast<int32_t>(AscendC::GetBlockIdx());
+    int32_t nblocks = static_cast<int32_t>(AscendC::GetBlockNum());
+    if (bid >= M || n_splits <= 0) return;
+
+    const bool has_inj = (inj_out_gm != nullptr && N >= hc_low + RAW_HC_STREAMS);
+    int32_t n_al = (N + 15) & ~15;
+
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
+    pipe.InitBuffer(ub, 32 * 1024);
+    uint32_t off = 0;
+    auto acc     = raw_aiv_ub_alloc<float>(ub, n_al, off);
+    auto pBuf0   = raw_aiv_ub_alloc<float>(ub, n_al, off);
+    auto pBuf1   = raw_aiv_ub_alloc<float>(ub, n_al, off);
+    auto sumBf16 = raw_aiv_ub_alloc<bfloat16_t>(ub, n_al, off);
+    auto tmpFp32 = raw_aiv_ub_alloc<float>(ub, hc_low, off);
+    auto lowBf16 = raw_aiv_ub_alloc<bfloat16_t>(ub, hc_low, off);
+    auto injFp32 = raw_aiv_ub_alloc<float>(ub, 16, off);
+    auto injTmp  = raw_aiv_ub_alloc<float>(ub, 16, off);
+    auto injBf16 = raw_aiv_ub_alloc<bfloat16_t>(ub, 16, off);
+
+    AscendC::GlobalTensor<float> wsG;
+    AscendC::GlobalTensor<bfloat16_t> lowG, injG;
+    wsG.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(ws_fp32_gm));
+    lowG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(low_out_gm));
+    if (has_inj) {
+        injG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(inj_out_gm));
+    }
+    AscendC::DataCopyExtParams injCp{1, 8u, 0, 0, 0};
+
+    int64_t split_stride = static_cast<int64_t>(M) * N;
+    for (int32_t r = bid; r < M; r += nblocks) {
+        int64_t row_off = static_cast<int64_t>(r) * N;
+
+        AscendC::DataCopy(acc, wsG[row_off], N);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        if (n_splits > 1) {
+            AscendC::DataCopy(pBuf0, wsG[split_stride + row_off], N);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
+        }
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+
+        for (int32_t sp = 1; sp < n_splits; ++sp) {
+            int32_t slot = (sp - 1) & 1;
+            int32_t nxt_slot = slot ^ 1;
+            if (sp + 1 < n_splits) {
+                if (sp >= 2) {
+                    if (nxt_slot == 0) AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
+                    else               AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
+                }
+                int64_t nxt_off = static_cast<int64_t>(sp + 1) * split_stride + row_off;
+                if (nxt_slot == 0) {
+                    AscendC::DataCopy(pBuf0, wsG[nxt_off], N);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
+                } else {
+                    AscendC::DataCopy(pBuf1, wsG[nxt_off], N);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
+                }
+            }
+            if (slot == 0) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
+                AscendC::Add(acc, acc, pBuf0, N);
+                if (sp + 2 < n_splits) {
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
+                }
+            } else {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
+                AscendC::Add(acc, acc, pBuf1, N);
+                if (sp + 2 < n_splits) {
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
+                }
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+
+        AscendC::Cast(sumBf16, acc, AscendC::RoundMode::CAST_RINT, N);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Cast(acc, sumBf16, AscendC::RoundMode::CAST_NONE, N);
+        AscendC::PipeBarrier<PIPE_V>();
+
+        AscendC::Muls(pBuf0, acc, 0.25f, hc_low);
+        AscendC::PipeBarrier<PIPE_V>();
+        raw_aiv_silu(pBuf0, pBuf0, tmpFp32, hc_low);
+        AscendC::Cast(lowBf16, pBuf0, AscendC::RoundMode::CAST_RINT, hc_low);
+
+        if (has_inj) {
+            AscendC::Muls(injFp32, acc[hc_low], 0.25f, 8);
+            AscendC::PipeBarrier<PIPE_V>();
+            raw_aiv_sigmoid(injFp32, injFp32, injTmp, 8);
+            AscendC::Muls(injFp32, injFp32, 2.0f, 8);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Cast(injBf16, injFp32, AscendC::RoundMode::CAST_RINT, 8);
+        }
+
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::DataCopy(lowG[static_cast<int64_t>(r) * hc_low], lowBf16, hc_low);
+        if (has_inj) {
+            AscendC::DataCopyPad(injG[static_cast<int64_t>(r) * RAW_HC_STREAMS], injBf16, injCp);
+        }
+        if (r + nblocks < M) {
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+        }
+    }
+}
