@@ -399,9 +399,10 @@ public:
     void* gqa_part_o = nullptr;        // [16, 16, n_q_local, 256] FP32
     void* gqa_part_m = nullptr;        // [16, 16, n_q_local] FP32
     void* gqa_part_l = nullptr;        // [16, 16, n_q_local] FP32
-    void* qsa_cube_ws = nullptr;       // [24 * 192 KiB] L2-resident Cube QSA scratch
+    void* qsa_cube_ws = nullptr;       // [24 * 192 KiB] L2-resident Cube QSA & Indexer scratch
     uint64_t qsa_cube_ws_bytes = 0;
     bool enable_qsa_cube = true;
+    bool enable_idx_cube = true;
     int32_t qsa_cube_min_batch = 16;   // Dense decode uses Cube for B >= min_batch; prefill & sparse always use Cube
     void* idx_scores_buf = nullptr;    // [LC_SCORE_CHUNK, max_idx_blocks] FP32
     void* sparse_blks_buf = nullptr;   // [max_step_tokens, topk_blocks] I32
@@ -1047,6 +1048,13 @@ public:
         }
         if (const char* env = std::getenv("XENGINE_RAWOPS_QSA_CUBE_MIN_BATCH")) {
             qsa_cube_min_batch = std::max(1, std::atoi(env));
+        }
+        const bool idx_cube_supported =
+            (ops.q4_qsa_sparse_idx_cube != nullptr) &&
+            (cfg.indexer_n_heads == 4) && (cfg.indexer_head_dim == 128);
+        enable_idx_cube = idx_cube_supported;
+        if (const char* env = std::getenv("XENGINE_RAWOPS_IDX_CUBE")) {
+            enable_idx_cube = (std::atoi(env) != 0) && idx_cube_supported;
         }
 
         // 1. Multi-process HCCS P2P IPC bootstrap (zero HCCL!)
@@ -1795,23 +1803,48 @@ public:
                 int32_t sparse_k = 0;
                 if (is_longctx && ops.q4_qsa_sparse_idx != nullptr) {
                     int32_t max_blks = std::clamp((max_kv_len + 3) / 4, topk_blocks, max_idx_blocks);
+                    const bool use_cube_idx =
+                        enable_idx_cube && ops.q4_qsa_sparse_idx_cube != nullptr &&
+                        (!is_decode || (rows >= 8 && max_blks >= 4096) || rows >= 16);
                     for (int32_t r0 = 0; r0 < rows; r0 += LC_SCORE_CHUNK) {
                         int32_t cur = std::min(LC_SCORE_CHUNK, rows - r0);
-                        rawops_q4_qsa_sparse_idx_desc_t sid{};
-                        sid.struct_size = sizeof(sid);
-                        sid.idx_q = q4_cbyte_off(idx_q_buf, static_cast<size_t>(r0) * cfg.indexer_n_heads * cfg.indexer_head_dim * 2);
-                        sid.idx_k_comp = idx_k_comp_caches[ql];
-                        sid.block_table_i32 = block_table_npu;
-                        sid.positions_i32 = q4_cbyte_off(positions_npu, static_cast<size_t>(r0) * 4);
-                        sid.tok_to_seq_i32 = q4_cbyte_off(tts_ptr, static_cast<size_t>(r0) * 4);
-                        sid.scores_f32 = idx_scores_buf;
-                        sid.sparse_blks_i32 = q4_byte_off(sparse_blks_buf, static_cast<size_t>(r0) * topk_blocks * 4);
-                        sid.num_rows = cur;
-                        sid.max_pages = max_pages_per_seq;
-                        sid.max_blks = max_blks;
-                        sid.topk_blks = topk_blocks;
-                        sid.max_aiv = static_cast<int32_t>(info.aiv_cores);
-                        q4_op_check(ops.q4_qsa_sparse_idx(&sid, stream), "q4_qsa_sparse_idx");
+                        if (use_cube_idx) {
+                            rawops_q4_qsa_sparse_idx_cube_desc_t sid{};
+                            sid.struct_size = sizeof(sid);
+                            sid.flags = !is_decode ? RAWOPS_Q4_IDX_CUBE_GROUP_Q : 0u;
+                            sid.idx_q = q4_cbyte_off(idx_q_buf, static_cast<size_t>(r0) * cfg.indexer_n_heads * cfg.indexer_head_dim * 2);
+                            sid.idx_k_comp = idx_k_comp_caches[ql];
+                            sid.block_table_i32 = block_table_npu;
+                            sid.positions_i32 = q4_cbyte_off(positions_npu, static_cast<size_t>(r0) * 4);
+                            sid.tok_to_seq_i32 = q4_cbyte_off(tts_ptr, static_cast<size_t>(r0) * 4);
+                            sid.scores_f32 = idx_scores_buf;
+                            sid.sparse_blks_i32 = q4_byte_off(sparse_blks_buf, static_cast<size_t>(r0) * topk_blocks * 4);
+                            sid.ws = qsa_cube_ws;
+                            sid.ws_bytes = qsa_cube_ws_bytes;
+                            sid.num_rows = cur;
+                            sid.max_pages = max_pages_per_seq;
+                            sid.max_blks = max_blks;
+                            sid.topk_blks = topk_blocks;
+                            sid.max_aic = static_cast<int32_t>(info.aic_cores);
+                            sid.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                            q4_op_check(ops.q4_qsa_sparse_idx_cube(&sid, stream), "q4_qsa_sparse_idx_cube");
+                        } else {
+                            rawops_q4_qsa_sparse_idx_desc_t sid{};
+                            sid.struct_size = sizeof(sid);
+                            sid.idx_q = q4_cbyte_off(idx_q_buf, static_cast<size_t>(r0) * cfg.indexer_n_heads * cfg.indexer_head_dim * 2);
+                            sid.idx_k_comp = idx_k_comp_caches[ql];
+                            sid.block_table_i32 = block_table_npu;
+                            sid.positions_i32 = q4_cbyte_off(positions_npu, static_cast<size_t>(r0) * 4);
+                            sid.tok_to_seq_i32 = q4_cbyte_off(tts_ptr, static_cast<size_t>(r0) * 4);
+                            sid.scores_f32 = idx_scores_buf;
+                            sid.sparse_blks_i32 = q4_byte_off(sparse_blks_buf, static_cast<size_t>(r0) * topk_blocks * 4);
+                            sid.num_rows = cur;
+                            sid.max_pages = max_pages_per_seq;
+                            sid.max_blks = max_blks;
+                            sid.topk_blks = topk_blocks;
+                            sid.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                            q4_op_check(ops.q4_qsa_sparse_idx(&sid, stream), "q4_qsa_sparse_idx");
+                        }
                     }
                     sparse_ptr = sparse_blks_buf;
                     sparse_k = topk_blocks;
