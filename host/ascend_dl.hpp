@@ -178,6 +178,7 @@ struct RawOpsLib {
     int32_t (*q4_ple_dilated_conv1d_add)(const rawops_q4_ple_conv_desc_t*, void*) = nullptr;
     int32_t (*q4_gdn_conv1d)(const rawops_q4_gdn_conv_desc_t*, void*) = nullptr;
     int32_t (*q4_gdn_recurrence)(const rawops_q4_gdn_rec_desc_t*, void*) = nullptr;
+    int32_t (*q4_gdn_prefill_cube)(const rawops_q4_gdn_prefill_cube_desc_t*, void*) = nullptr;
     int32_t (*q4_gdn_decode_fused)(const rawops_q4_gdn_decode_fused_desc_t*, void*) = nullptr;
     int32_t (*q4_qsa_prologue)(const rawops_q4_qsa_prologue_desc_t*, void*) = nullptr;
     int32_t (*q4_qsa_paged_gqa)(const rawops_q4_qsa_gqa_desc_t*, void*) = nullptr;
@@ -227,6 +228,7 @@ struct RawOpsLib {
         AscendRT::load_sym(handle, "rawops_q4_ple_dilated_conv1d_add", q4_ple_dilated_conv1d_add, false);
         AscendRT::load_sym(handle, "rawops_q4_gdn_conv1d", q4_gdn_conv1d, false);
         AscendRT::load_sym(handle, "rawops_q4_gdn_recurrence", q4_gdn_recurrence, false);
+        AscendRT::load_sym(handle, "rawops_q4_gdn_prefill_cube", q4_gdn_prefill_cube, false);
         AscendRT::load_sym(handle, "rawops_q4_gdn_decode_fused", q4_gdn_decode_fused, false);
         AscendRT::load_sym(handle, "rawops_q4_qsa_prologue", q4_qsa_prologue, false);
         AscendRT::load_sym(handle, "rawops_q4_qsa_paged_gqa", q4_qsa_paged_gqa, false);

@@ -52,6 +52,7 @@
 #include "aclrtlaunch_qwen4_qsa_paged_gqa_splitk.h"
 #include "aclrtlaunch_qwen4_qsa_paged_gqa_splitk_reduce.h"
 #include "aclrtlaunch_raw_910c_mix_qsa_paged_gqa.h"
+#include "aclrtlaunch_raw_910c_mix_gdn_prefill.h"
 #include "aclrtlaunch_qwen4_router_softmax_topk8_shared.h"
 #include "aclrtlaunch_qwen4_router_softmax_topk8_shared_prefill.h"
 
@@ -365,6 +366,50 @@ int32_t rawops_q4_gdn_recurrence(const rawops_q4_gdn_rec_desc_t* d, void* stream
         mut(d->qsl_i32), mut(d->req_slots_i32), mut(d->positions_i32),
         d->num_seqs, d->n_k, d->n_v, d->conv_dim, d->proj_dim,
         d->eps, d->gate_is_sigmoid, d->is_decode, 0));
+    return 0;
+}
+
+int32_t rawops_q4_gdn_prefill_cube(const rawops_q4_gdn_prefill_cube_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(*d)) return -1;
+    if (d->flags != 0u) return -1;
+    if (d->num_seqs < 0 || d->num_seqs > (INT32_MAX - 16)) return -1;
+    if (d->num_rows < 0 || d->num_rows > (INT32_MAX - 48)) return -1;
+    if (d->n_k <= 0 || d->n_v <= 0 || d->n_v > 32 || d->n_k > d->n_v || (d->n_v % d->n_k) != 0) return -1;
+    if (d->conv_dim < (2 * d->n_k + d->n_v) * 128 || d->conv_dim > 1048576 || (d->conv_dim & 15) != 0) return -1;
+    if (d->proj_dim < d->conv_dim + d->n_v * 128 + 2 * d->n_v || d->proj_dim > (INT32_MAX / 2) ||
+        (d->proj_dim & 15) != 0) return -1;
+    if (d->max_aic < 0 || d->max_aiv < 0) return -1;
+    if (static_cast<int64_t>(d->num_rows) * static_cast<int64_t>(d->n_v) > static_cast<int64_t>(INT32_MAX - 48)) {
+        return -1;
+    }
+    if (d->num_seqs == 0 || d->num_rows == 0) return 0;
+    if (!d->qkv_conv || !d->qkvzba || !d->ssm_states || !d->a_log || !d->dt_bias ||
+        !d->norm_w || !d->y_raw || !d->out_bf16 || !d->qsl_i32 || !d->req_slots_i32 ||
+        !d->positions_i32 || !d->ws) {
+        return -1;
+    }
+    if ((reinterpret_cast<uintptr_t>(d->ws) & 63u) != 0u) return -1;
+
+    const int64_t total_tasks = static_cast<int64_t>(d->num_seqs) * static_cast<int64_t>(d->n_v);
+    if (total_tasks > INT32_MAX) return -1;
+    const int32_t cap = (d->max_aic > 0 && d->max_aic <= 24) ? d->max_aic : 24;
+    const uint32_t grid = static_cast<uint32_t>(total_tasks < cap ? total_tasks : cap);
+    const uint64_t needed_ws = static_cast<uint64_t>(grid) * 384ull * 1024ull;
+    if (d->ws_bytes < needed_ws) return -2;
+
+    auto st = reinterpret_cast<aclrtStream>(stream);
+    RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_mix_gdn_prefill)(
+        grid, st,
+        mut(d->qkv_conv), mut(d->qkvzba), d->ssm_states,
+        mut(d->a_log), mut(d->dt_bias), d->y_raw,
+        mut(d->qsl_i32), mut(d->req_slots_i32), mut(d->positions_i32), d->ws,
+        d->num_seqs, d->n_k, d->n_v, d->conv_dim, d->proj_dim));
+    uint32_t bd_norm = q4_clamp_aiv(static_cast<int64_t>(d->num_rows) * d->n_v, d->max_aiv);
+    RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_rmsnorm_gated)(
+        bd_norm, st,
+        d->y_raw, mut(d->qkvzba), mut(d->norm_w), d->out_bf16,
+        d->num_rows, d->n_v, d->conv_dim, d->proj_dim,
+        d->eps, d->gate_is_sigmoid));
     return 0;
 }
 

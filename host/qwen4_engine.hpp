@@ -399,10 +399,12 @@ public:
     void* gqa_part_o = nullptr;        // [16, 16, n_q_local, 256] FP32
     void* gqa_part_m = nullptr;        // [16, 16, n_q_local] FP32
     void* gqa_part_l = nullptr;        // [16, 16, n_q_local] FP32
-    void* qsa_cube_ws = nullptr;       // [24 * 192 KiB] L2-resident Cube QSA scratch
+    void* qsa_cube_ws = nullptr;       // [24 * 384 KiB] L2-resident Cube QSA / GDN scratch
     uint64_t qsa_cube_ws_bytes = 0;
     bool enable_qsa_cube = true;
+    bool enable_gdn_cube = true;
     int32_t qsa_cube_min_batch = 16;   // Dense decode uses Cube for B >= min_batch; prefill & sparse always use Cube
+    int32_t gdn_cube_min_rows = 64;    // Prefill uses Cube Chunkwise WY when total rows >= gdn_cube_min_rows
     void* idx_scores_buf = nullptr;    // [LC_SCORE_CHUNK, max_idx_blocks] FP32
     void* sparse_blks_buf = nullptr;   // [max_step_tokens, topk_blocks] I32
     void* attn_partial_buf = nullptr;  // [max_step_tokens, H] BF16
@@ -1048,6 +1050,19 @@ public:
         if (const char* env = std::getenv("XENGINE_RAWOPS_QSA_CUBE_MIN_BATCH")) {
             qsa_cube_min_batch = std::max(1, std::atoi(env));
         }
+        const bool gdn_cube_supported =
+            (ops.q4_gdn_prefill_cube != nullptr) &&
+            (cfg.linear_key_head_dim == 128) && (cfg.linear_value_head_dim == 128) &&
+            (n_k_local > 0) && (n_v_local > 0) && (n_v_local <= 32) &&
+            (n_k_local <= n_v_local) && ((n_v_local % n_k_local) == 0) &&
+            ((gdn_conv_dim & 15) == 0) && ((gdn_proj_dim_pad & 15) == 0);
+        enable_gdn_cube = gdn_cube_supported;
+        if (const char* env = std::getenv("XENGINE_RAWOPS_GDN_CUBE")) {
+            enable_gdn_cube = (std::atoi(env) != 0) && gdn_cube_supported;
+        }
+        if (const char* env = std::getenv("XENGINE_RAWOPS_GDN_CUBE_MIN_ROWS")) {
+            gdn_cube_min_rows = std::max(1, std::atoi(env));
+        }
 
         // 1. Multi-process HCCS P2P IPC bootstrap (zero HCCL!)
         p2p_buf       = dalloc(RAWOPS_P2P_BUF_BYTES, true);
@@ -1396,7 +1411,7 @@ public:
         gqa_part_o       = dalloc(16ull * 16 * n_q_local * cfg.head_dim * 4, false);
         gqa_part_m       = dalloc(16ull * 16 * n_q_local * 4, false);
         gqa_part_l       = dalloc(16ull * 16 * n_q_local * 4, false);
-        qsa_cube_ws_bytes = 24ull * 192ull * 1024ull;
+        qsa_cube_ws_bytes = 24ull * 384ull * 1024ull;
         qsa_cube_ws      = dalloc(qsa_cube_ws_bytes, false);
         idx_scores_buf   = dalloc(static_cast<size_t>(LC_SCORE_CHUNK) * max_idx_blocks * 4, false);
         sparse_blks_buf  = dalloc(static_cast<size_t>(mt) * topk_blocks * 4, false);
@@ -1931,31 +1946,62 @@ public:
                     gcd.max_aiv = static_cast<int32_t>(info.aiv_cores);
                     q4_op_check(ops.q4_gdn_conv1d(&gcd, stream), "q4_gdn_conv1d");
 
-                    rawops_q4_gdn_rec_desc_t grd{};
-                    grd.struct_size = sizeof(grd);
-                    grd.qkv_conv = gdn_conv_out_buf;
-                    grd.qkvzba = qkv_proj_buf;
-                    grd.ssm_states = gdn_ssm_states[gl];
-                    grd.a_log = gdn.a_log;
-                    grd.dt_bias = gdn.dt_bias;
-                    grd.norm_w = gdn.norm_w;
-                    grd.out_bf16 = gdn_out_buf;
-                    grd.qsl_i32 = qsl_ptr;
-                    grd.req_slots_i32 = req_slots_npu;
-                    grd.positions_i32 = positions_npu;
-                    grd.y_raw = gdn_y_raw_buf;
-                    grd.num_seqs = num_seqs;
-                    grd.num_rows = rows;
-                    grd.n_k = n_k_local;
-                    grd.n_v = n_v_local;
-                    grd.conv_dim = gdn_conv_dim;
-                    grd.proj_dim = gdn_proj_dim_pad;
-                    grd.eps = cfg.rms_norm_eps;
-                    grd.gate_is_sigmoid = cfg.gate_is_sigmoid ? 1 : 0;
-                    grd.is_decode = is_decode ? 1 : 0;
-                    grd.v_splits = choose_gdn_v_splits(num_seqs, is_decode);
-                    grd.max_aiv = static_cast<int32_t>(info.aiv_cores);
-                    q4_op_check(ops.q4_gdn_recurrence(&grd, stream), "q4_gdn_recurrence");
+                    if (!is_decode && enable_gdn_cube && ops.q4_gdn_prefill_cube != nullptr &&
+                        rows >= gdn_cube_min_rows && num_seqs > 0 && (rows / num_seqs) >= 32) {
+                        rawops_q4_gdn_prefill_cube_desc_t gdc{};
+                        gdc.struct_size = sizeof(gdc);
+                        gdc.flags = 0u;
+                        gdc.qkv_conv = gdn_conv_out_buf;
+                        gdc.qkvzba = qkv_proj_buf;
+                        gdc.ssm_states = gdn_ssm_states[gl];
+                        gdc.a_log = gdn.a_log;
+                        gdc.dt_bias = gdn.dt_bias;
+                        gdc.norm_w = gdn.norm_w;
+                        gdc.y_raw = gdn_y_raw_buf;
+                        gdc.out_bf16 = gdn_out_buf;
+                        gdc.qsl_i32 = qsl_ptr;
+                        gdc.req_slots_i32 = req_slots_npu;
+                        gdc.positions_i32 = positions_npu;
+                        gdc.ws = qsa_cube_ws;
+                        gdc.ws_bytes = qsa_cube_ws_bytes;
+                        gdc.num_seqs = num_seqs;
+                        gdc.num_rows = rows;
+                        gdc.n_k = n_k_local;
+                        gdc.n_v = n_v_local;
+                        gdc.conv_dim = gdn_conv_dim;
+                        gdc.proj_dim = gdn_proj_dim_pad;
+                        gdc.eps = cfg.rms_norm_eps;
+                        gdc.gate_is_sigmoid = cfg.gate_is_sigmoid ? 1 : 0;
+                        gdc.max_aic = static_cast<int32_t>(info.aic_cores);
+                        gdc.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                        q4_op_check(ops.q4_gdn_prefill_cube(&gdc, stream), "q4_gdn_prefill_cube");
+                    } else {
+                        rawops_q4_gdn_rec_desc_t grd{};
+                        grd.struct_size = sizeof(grd);
+                        grd.qkv_conv = gdn_conv_out_buf;
+                        grd.qkvzba = qkv_proj_buf;
+                        grd.ssm_states = gdn_ssm_states[gl];
+                        grd.a_log = gdn.a_log;
+                        grd.dt_bias = gdn.dt_bias;
+                        grd.norm_w = gdn.norm_w;
+                        grd.out_bf16 = gdn_out_buf;
+                        grd.qsl_i32 = qsl_ptr;
+                        grd.req_slots_i32 = req_slots_npu;
+                        grd.positions_i32 = positions_npu;
+                        grd.y_raw = gdn_y_raw_buf;
+                        grd.num_seqs = num_seqs;
+                        grd.num_rows = rows;
+                        grd.n_k = n_k_local;
+                        grd.n_v = n_v_local;
+                        grd.conv_dim = gdn_conv_dim;
+                        grd.proj_dim = gdn_proj_dim_pad;
+                        grd.eps = cfg.rms_norm_eps;
+                        grd.gate_is_sigmoid = cfg.gate_is_sigmoid ? 1 : 0;
+                        grd.is_decode = is_decode ? 1 : 0;
+                        grd.v_splits = choose_gdn_v_splits(num_seqs, is_decode);
+                        grd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                        q4_op_check(ops.q4_gdn_recurrence(&grd, stream), "q4_gdn_recurrence");
+                    }
                 }
 
                 emit_gemm_nz_nt(gdn_out_buf, gdn.w_out_nz, attn_partial_buf, rows, H, n_v_local * cfg.linear_value_head_dim);

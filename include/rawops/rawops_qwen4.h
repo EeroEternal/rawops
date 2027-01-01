@@ -290,6 +290,42 @@ typedef struct rawops_q4_gdn_decode_fused_desc_t {
     int32_t     max_aiv;
 } rawops_q4_gdn_decode_fused_desc_t;
 
+// 15c. Cube-Accelerated MIX_AIC_1_2 Chunkwise WY GDN Prefill (BT=64, DK=128, DV=128) + Gated RMSNorm
+//      Contract:
+//        - 0 <= num_seqs <= INT32_MAX - 16, 0 <= num_rows <= INT32_MAX - 48 (0 is a validated no-op),
+//          1 <= n_k <= n_v <= 32, (n_v % n_k) == 0,
+//          conv_dim >= (2 * n_k + n_v) * 128, conv_dim <= 1048576, (conv_dim & 15) == 0,
+//          proj_dim >= conv_dim + n_v * 128 + 2 * n_v, proj_dim <= INT32_MAX / 2, (proj_dim & 15) == 0,
+//          max_aic >= 0 (0 defaults to 24; > 24 clamps to 24), max_aiv >= 0, flags == 0.
+//        - ws must be 64-byte aligned with ws_bytes >= grid * 384 KiB (returns -2 if too small).
+typedef struct rawops_q4_gdn_prefill_cube_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* qkv_conv;      // [num_rows, conv_dim] BF16
+    const void* qkvzba;        // [num_rows, proj_dim] BF16
+    void*       ssm_states;    // [state_slots, n_v, 128, 128] FP32
+    const void* a_log;         // [n_v] FP32
+    const void* dt_bias;       // [n_v] FP32
+    const void* norm_w;        // [128] BF16
+    void*       y_raw;         // [num_rows, n_v * 128] BF16 scratch
+    void*       out_bf16;      // [num_rows, n_v * 128] BF16 output
+    const void* qsl_i32;       // [num_seqs + 1] I32
+    const void* req_slots_i32; // [num_seqs] I32
+    const void* positions_i32; // [num_rows] I32
+    void*       ws;            // L2-resident scratch (64B aligned, >= grid * 384 KiB)
+    uint64_t    ws_bytes;
+    int32_t     num_seqs;
+    int32_t     num_rows;
+    int32_t     n_k;
+    int32_t     n_v;
+    int32_t     conv_dim;
+    int32_t     proj_dim;
+    float       eps;
+    int32_t     gate_is_sigmoid;
+    int32_t     max_aic;
+    int32_t     max_aiv;
+} rawops_q4_gdn_prefill_cube_desc_t;
+
 // 16. QSA prologue: Q/K/idx_q norm + partial NeoX RoPE(64) + KV scatter + Block-4 idx_k compress
 typedef struct rawops_q4_qsa_prologue_desc_t {
     uint32_t    struct_size;
@@ -495,6 +531,7 @@ int32_t rawops_q4_ple_gate_norm(const rawops_q4_ple_gate_norm_desc_t* desc, void
 int32_t rawops_q4_ple_dilated_conv1d_add(const rawops_q4_ple_conv_desc_t* desc, void* stream);
 int32_t rawops_q4_gdn_conv1d(const rawops_q4_gdn_conv_desc_t* desc, void* stream);
 int32_t rawops_q4_gdn_recurrence(const rawops_q4_gdn_rec_desc_t* desc, void* stream);
+int32_t rawops_q4_gdn_prefill_cube(const rawops_q4_gdn_prefill_cube_desc_t* desc, void* stream);
 int32_t rawops_q4_gdn_decode_fused(const rawops_q4_gdn_decode_fused_desc_t* desc, void* stream);
 int32_t rawops_q4_qsa_prologue(const rawops_q4_qsa_prologue_desc_t* desc, void* stream);
 int32_t rawops_q4_qsa_paged_gqa(const rawops_q4_qsa_gqa_desc_t* desc, void* stream);

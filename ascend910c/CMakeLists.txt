@@ -94,6 +94,7 @@ if(RAWOPS_BUILD_QWEN4)
     ascendc_library(rawops_qwen4_910c_kernels STATIC
         src/raw_910c_qwen4_util.cpp
         src/raw_cube_qsa.cpp
+        src/raw_cube_gdn.cpp
         src/qwen4_ascend_kernels.cpp
     )
     add_library(rawops_qwen4_910c SHARED
@@ -141,6 +142,24 @@ if(RAWOPS_BUILD_QWEN4)
         ${CMAKE_DL_LIBS}
     )
     target_compile_options(rawops_910c_test_qsa_cube PRIVATE -O3)
+
+    add_executable(rawops_910c_test_gdn_cube src/test_gdn_cube_910c.cpp)
+    target_include_directories(rawops_910c_test_gdn_cube PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        ${ASCEND_CANN_PACKAGE_PATH}/include
+        ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/include
+    )
+    target_link_directories(rawops_910c_test_gdn_cube PRIVATE
+        ${ASCEND_CANN_PACKAGE_PATH}/lib64
+        ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/lib64
+    )
+    target_link_libraries(rawops_910c_test_gdn_cube PRIVATE
+        rawops_qwen4_910c
+        ascendcl
+        runtime
+        ${CMAKE_DL_LIBS}
+    )
+    target_compile_options(rawops_910c_test_gdn_cube PRIVATE -O3)
 endif()
 
 # Optional benchmark library (includes baseline + high-level tuned + aclnnMm ref)
