@@ -84,6 +84,10 @@ inline void* mut(const void* p) { return const_cast<void*>(p); }
 
 extern "C" {
 
+uint64_t rawops_q4_capabilities(void) {
+    return RAWOPS_Q4_CAP_GDN_APC_SAVE;
+}
+
 int32_t rawops_q4_bf16_nd_to_nz(const rawops_q4_nd_to_nz_desc_t* d, void* stream) {
     if (!d || d->struct_size < sizeof(*d) || !d->src_bf16 || !d->dst_nz) return -1;
     if (d->N <= 0 || d->K <= 0 || (d->N & 15) != 0 || (d->K & 15) != 0) return -1;
@@ -364,24 +368,41 @@ int32_t rawops_q4_gdn_conv1d(const rawops_q4_gdn_conv_desc_t* d, void* stream) {
         if (d->num_apc_ckpts < 0 || d->num_apc_ckpts > 1024) return -1;
         if (d->num_apc_ckpts > 0) {
             if (!d->apc_conv_states || !d->apc_src_rows_i32 || !d->apc_dst_ids_i32) return -1;
-            if (d->num_rows < 16) return -1;
+            if (d->num_rows < 16 || d->num_seqs <= 0 || d->num_seqs > 512) return -1;
             apc_conv = d->apc_conv_states;
             apc_src  = d->apc_src_rows_i32;
             apc_dst  = d->apc_dst_ids_i32;
             num_apc  = d->num_apc_ckpts;
         }
     }
-    if (d->num_seqs <= 0 || d->conv_dim <= 0) return 0;
+    if (d->num_seqs < 0 || d->num_rows < 0 || d->conv_dim < 0 || d->proj_dim < 0 || d->max_aiv < 0) return -1;
+    if (d->num_seqs == 0 || d->conv_dim == 0) {
+        return (num_apc > 0) ? -1 : 0;
+    }
+    if (!d->qkvzba || !d->conv_w || !d->conv_states || !d->out_bf16 ||
+        !d->qsl_i32 || !d->req_slots_i32 || !d->positions_i32) {
+        return -1;
+    }
+    if (d->conv_dim > 1048576 || d->proj_dim < d->conv_dim || d->proj_dim > (INT32_MAX / 2)) return -1;
+
     auto st = reinterpret_cast<aclrtStream>(stream);
     int32_t ring4 = (d->flags & RAWOPS_Q4_GDN_RING4) ? 1 : 0;
-    if (!req_save && !d->is_decode && d->num_rows >= 16) {
+    // Prefill tiled fwd kernel uses UB buffers sized for MAX_SEQS = 512; sequences > 512
+    // safely fall back to qwen4_gdn_conv1d when APC save is not requested (APC save > 512 is rejected above).
+    if (!req_save && !d->is_decode && d->num_rows >= 16 && d->num_seqs <= 512) {
         int32_t chunk = ((d->conv_dim % 1280) == 0)
             ? 1280
             : (((d->conv_dim % 640) == 0) ? 640 : (((d->conv_dim % 512) == 0) ? 512 : 256));
-        int32_t n_chunks = d->conv_dim / chunk;
-        const int64_t state_tasks = static_cast<int64_t>(d->num_seqs + num_apc) * n_chunks;
+        if ((d->conv_dim % chunk) != 0) return -1;
+        if (d->num_rows > (INT32_MAX - 7)) return -1;
+        const int32_t n_chunks = d->conv_dim / chunk;
+        const int64_t n_t_tiles = (static_cast<int64_t>(d->num_rows) + 7) / 8;
+        const int64_t fwd_tasks = n_t_tiles * static_cast<int64_t>(n_chunks);
+        const int64_t state_tasks =
+            (static_cast<int64_t>(d->num_seqs) + static_cast<int64_t>(num_apc)) * static_cast<int64_t>(n_chunks);
+        if (fwd_tasks > static_cast<int64_t>(INT32_MAX - 48)) return -1;
         if (state_tasks > static_cast<int64_t>(INT32_MAX - 48)) return -1;
-        uint32_t bd_tiles = q4_clamp_aiv(static_cast<int64_t>((d->num_rows + 7) / 8) * n_chunks, d->max_aiv);
+        uint32_t bd_tiles = q4_clamp_aiv(fwd_tasks, d->max_aiv);
         uint32_t bd_state = q4_clamp_aiv(state_tasks, d->max_aiv);
         RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_conv1d_prefill_fwd)(
             bd_tiles, st, mut(d->qkvzba), mut(d->conv_w), d->conv_states, d->out_bf16,
@@ -392,8 +413,11 @@ int32_t rawops_q4_gdn_conv1d(const rawops_q4_gdn_conv_desc_t* d, void* stream) {
             mut(d->qsl_i32), mut(d->req_slots_i32), mut(d->positions_i32),
             apc_conv, mut(apc_src), mut(apc_dst), d->num_seqs, num_apc, d->conv_dim, d->proj_dim, ring4));
     } else {
-        int32_t n_chunks = d->conv_dim / 256;
-        uint32_t bd = q4_clamp_aiv(static_cast<int64_t>(d->num_seqs) * n_chunks, d->max_aiv);
+        if ((d->conv_dim % 256) != 0) return -1;
+        const int32_t n_chunks = d->conv_dim / 256;
+        const int64_t tasks = static_cast<int64_t>(d->num_seqs) * static_cast<int64_t>(n_chunks);
+        if (tasks > static_cast<int64_t>(INT32_MAX - 48)) return -1;
+        uint32_t bd = q4_clamp_aiv(tasks, d->max_aiv);
         RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_conv1d)(
             bd, st, mut(d->qkvzba), mut(d->conv_w), d->conv_states, save_conv, d->out_bf16,
             mut(d->qsl_i32), mut(d->req_slots_i32), mut(d->positions_i32),

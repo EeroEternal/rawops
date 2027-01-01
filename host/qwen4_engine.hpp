@@ -1601,7 +1601,7 @@ public:
             std::fprintf(stderr,
                          "[qwen4_engine] READY in %.2fs | soc=%s TP=%d EP=%d L=%d (GDN=%d QSA=%d) "
                          "PLE=%d E_loc=%d kv_pages=%d max_ctx=%d free_hbm=%u/%u MiB "
-                         "graphs=%zu lc_graphs=%zu mtp=%d (v_graphs=%zu m_graphs=%zu) apc_ckpts=%d sampler=%d\n",
+                         "graphs=%zu lc_graphs=%zu mtp=%d (v_graphs=%zu m_graphs=%zu) apc_ckpts=%d (fused_conv=%d) sampler=%d\n",
                          total_s, info.soc_name, world_size, world_size,
                          cfg.num_hidden_layers, num_gdn_layers, num_qsa_layers,
                          ple.present ? 1 : 0, e_per_rank, num_kv_pages, max_model_len,
@@ -1609,6 +1609,7 @@ public:
                          longctx_decode_graphs.size(), num_spec_tokens,
                          verify_graphs.size(), mtp.full_graphs.size(),
                          num_recurrent_checkpoints,
+                         ops.has_q4_gdn_apc_save() ? 1 : 0,
                          ops.q4_tp_sample_prep ? 1 : 0);
         }
         return true;
@@ -2508,7 +2509,8 @@ public:
                 } else {
                     const int32_t n_apc_ckpts = has_apc ? static_cast<int32_t>(apc_plan->ckpts.size()) : 0;
                     const bool use_fused_apc_conv =
-                        has_apc && !save_states && !is_decode && rows >= 16 &&
+                        has_apc && ops.has_q4_gdn_apc_save() && !save_states && !is_decode &&
+                        rows >= 16 && num_seqs <= 512 &&
                         apc_plan->all_gdn_conv_fast && n_apc_ckpts > 0 && n_apc_ckpts <= ApcState::MAX_CKPTS;
 
                     if (has_apc && !use_fused_apc_conv) {
