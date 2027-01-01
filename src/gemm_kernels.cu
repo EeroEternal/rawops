@@ -365,7 +365,7 @@ __device__ __forceinline__ void mma_gemm_impl(
         cp_async_commit();
     };
 
-    int num_k_tiles = (K + BK - 1) / BK;
+    int num_k_tiles = (K > 0) ? ((K - 1) / BK + 1) : 0;
 
     // Prologue: fill STAGES - 1 stages
     #pragma unroll
@@ -522,8 +522,8 @@ extern "C" __global__ __launch_bounds__(128, 2) void gemm_l3_mma_splitk_64x64(
     int block_n = blockIdx.x * BN;
     int sk = blockIdx.z;
 
-    int total_k_tiles = (K + BK - 1) / BK;
-    int tiles_per_split = (total_k_tiles + split_k - 1) / split_k;
+    int total_k_tiles = (K > 0) ? ((K - 1) / BK + 1) : 0;
+    int tiles_per_split = (total_k_tiles > 0) ? ((total_k_tiles - 1) / split_k + 1) : 0;
     int kt_begin = sk * tiles_per_split;
     int kt_end = min(total_k_tiles, kt_begin + tiles_per_split);
     int my_tiles = max(0, kt_end - kt_begin);
@@ -974,8 +974,8 @@ extern "C" __global__ __launch_bounds__(128, 3) void gemm_l3_mma_splitk_16x64(
     int block_n = blockIdx.x * BN;
     int sk = blockIdx.z;
 
-    int total_k_tiles = (K + BK - 1) / BK;
-    int tiles_per_split = (total_k_tiles + split_k - 1) / split_k;
+    int total_k_tiles = (K > 0) ? ((K - 1) / BK + 1) : 0;
+    int tiles_per_split = (total_k_tiles > 0) ? ((total_k_tiles - 1) / split_k + 1) : 0;
     int kt_begin = sk * tiles_per_split;
     int kt_end = min(total_k_tiles, kt_begin + tiles_per_split);
     int my_tiles = max(0, kt_end - kt_begin);

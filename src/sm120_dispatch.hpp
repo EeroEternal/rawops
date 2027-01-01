@@ -52,23 +52,24 @@ enum class KernelId : uint8_t {
 };
 
 struct WarpSplitKTacticSpec {
-    KernelId id;
     const char* name;
     int bn;
     int bm;
     int bk;
     int stages;
     unsigned int block_x;
+    KernelId id;
+    uint8_t _pad[3];
 };
 
 // Exact set of Warp Split-K kernels instantiated in src/gemm_kernels.cu.
 constexpr WarpSplitKTacticSpec kInstantiatedWarpSplitKTactics[] = {
-    {KernelId::WSK_N16_M8_K256_S6,  "WSK 16x8 k256 s6",  16,  8, 256, 6, 224},
-    {KernelId::WSK_N16_M8_K128_S5,  "WSK 16x8 k128 s5",  16,  8, 128, 5, 224},
-    {KernelId::WSK_N16_M16_K256_S5, "WSK 16x16 k256 s5", 16, 16, 256, 5, 256},
-    {KernelId::WSK_N16_M16_K128_S4, "WSK 16x16 k128 s4", 16, 16, 128, 4, 256},
-    {KernelId::WSK_N16_M32_K128_S5, "WSK 16x32 k128 s5", 16, 32, 128, 5, 256},
-    {KernelId::WSK_N32_M8_K256_S4,  "WSK 32x8 k256 s4",  32,  8, 256, 4, 224},
+    {"WSK 16x8 k256 s6",  16,  8, 256, 6, 224, KernelId::WSK_N16_M8_K256_S6,  {}},
+    {"WSK 16x8 k128 s5",  16,  8, 128, 5, 224, KernelId::WSK_N16_M8_K128_S5,  {}},
+    {"WSK 16x16 k256 s5", 16, 16, 256, 5, 256, KernelId::WSK_N16_M16_K256_S5, {}},
+    {"WSK 16x16 k128 s4", 16, 16, 128, 4, 256, KernelId::WSK_N16_M16_K128_S4, {}},
+    {"WSK 16x32 k128 s5", 16, 32, 128, 5, 256, KernelId::WSK_N16_M32_K128_S5, {}},
+    {"WSK 32x8 k256 s4",  32,  8, 256, 4, 224, KernelId::WSK_N32_M8_K256_S4,  {}},
 };
 
 constexpr bool is_instantiated_warp_splitk_tactic(int bn, int bm, int bk, int stages) {
@@ -81,7 +82,6 @@ constexpr bool is_instantiated_warp_splitk_tactic(int bn, int bm, int bk, int st
 }
 
 struct DispatchPlan {
-    KernelId kernel = KernelId::L3_MMA_64x64;
     const char* name = "L3 MMA 64x64";
     unsigned int gx = 1;
     unsigned int gy = 1;
@@ -89,8 +89,10 @@ struct DispatchPlan {
     unsigned int block_x = 128;
     unsigned int smem_bytes = 0;
     int split_k = 1;
+    KernelId kernel = KernelId::L3_MMA_64x64;
     bool needs_reduce = false;
     bool valid = false;
+    uint8_t _pad[5] = {};
 };
 
 constexpr bool validate_warp_splitk(
@@ -111,6 +113,7 @@ constexpr bool validate_warp_splitk(
 inline DispatchPlan select_sm120_plan(int M, int N, int K, int sm_count = 156) {
     DispatchPlan p{};
     if (M <= 0 || N <= 0 || K <= 0 || sm_count <= 0) return p;
+    if (K > INT_MAX - 64 || M > INT_MAX - 128 || N > INT_MAX - 128) return p;
     // Require even N (packed bf16x2 / float2 row writes) and K % 8 == 0 (16B cp.async / uint4)
     if ((N & 1) != 0 || (K & 7) != 0) return p;
     // Guard against signed 32-bit overflow in elems = M * N and grid dimensions

@@ -164,6 +164,7 @@ struct Accuracy {
     double cos_sim;
     float max_abs;
     bool has_nonfinite;
+    uint8_t _pad[3] = {};
 };
 
 Accuracy compare_bf16(const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
@@ -676,6 +677,7 @@ int main(int argc, char** argv) {
         ok_val &= !rawops::sm120::select_sm120_plan(16, 2048, 5120, 0).valid;
         ok_val &= !rawops::sm120::select_sm120_plan(16, 2048, 5120, -4).valid;
         ok_val &= !rawops::sm120::select_sm120_plan(100000, 100000, 5120, sm_count).valid;
+        ok_val &= !rawops::sm120::select_sm120_plan(1, 2, 2147483640, sm_count).valid; // K > INT_MAX - 64 rejected
         // Verify compare_bf16 rejects all-zero vs non-zero and NaN
         {
             std::vector<uint16_t> z(4, 0);
