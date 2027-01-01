@@ -55,6 +55,7 @@
 #include "aclrtlaunch_raw_910c_aiv_splitk_hc_down_act.h"
 
 #include <algorithm>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -75,65 +76,118 @@ struct RawopsScratchEntry {
     int32_t dev_id = -1;
     aclrtContext ctx = nullptr;
     aclrtStream stream = nullptr;  // nullptr represents the ACL default stream
+    std::mutex submit_mu;          // serializes same-stream scratch growth, Cube+AIV launches, and release
     void* ptr = nullptr;
     size_t bytes = 0;
+    bool retired = false;          // set under both submit_mu and g_rawops_ws_mu upon removal
 };
 
 static std::mutex g_rawops_ws_mu;
-static std::vector<RawopsScratchEntry> g_rawops_ws_cache;
+static std::vector<std::shared_ptr<RawopsScratchEntry>> g_rawops_ws_cache;
 
-// Thread-safe per-(device, context, stream) scratchpad allocator.
-// Eliminates multi-stream overwrite races when callers pass ws == nullptr.
-// Growing a stream's buffer synchronizes that stream before freeing the old allocation.
-inline void* rawops_get_stream_scratch(size_t needed_bytes, aclrtStream st) {
-    if (needed_bytes == 0) return nullptr;
+// Lock ordering: never acquire entry->submit_mu while holding g_rawops_ws_mu.
+// Valid order when nested: entry->submit_mu -> g_rawops_ws_mu.
+struct RawopsScratchLease {
+    std::shared_ptr<RawopsScratchEntry> entry;
+    std::unique_lock<std::mutex> lock;
+    void* ptr = nullptr;
+};
+
+// Thread-safe per-(device, context, stream) scratchpad lease.
+// Holds entry->submit_mu across lookup/growth through both Cube and AIV launches so:
+//   - Concurrent host threads on the SAME stream cannot interleave CubeA -> CubeB -> AIVA.
+//   - Concurrent release_*_scratch() calls wait for in-flight launches before syncing & freeing.
+//   - Different streams never block each other during allocation or synchronization.
+inline RawopsScratchLease rawops_acquire_stream_scratch(size_t needed_bytes, aclrtStream st) {
+    RawopsScratchLease lease{};
+    if (needed_bytes == 0) return lease;
     int32_t dev_id = 0;
     if (aclrtGetDevice(&dev_id) != ACL_SUCCESS || dev_id < 0) {
-        return nullptr;
+        return lease;
     }
     aclrtContext ctx = nullptr;
-    (void)aclrtGetCurrentContext(&ctx);
+    if (aclrtGetCurrentContext(&ctx) != ACL_SUCCESS) {
+        return lease;
+    }
 
     size_t target_bytes = rawops_align_up(
         needed_bytes > RAWOPS_SCRATCH_MIN_BYTES ? needed_bytes : RAWOPS_SCRATCH_MIN_BYTES,
         RAWOPS_WS_ALIGN_BYTES);
 
-    void* old_to_free = nullptr;
-    void* result_ptr = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(g_rawops_ws_mu);
-        for (auto& e : g_rawops_ws_cache) {
-            if (e.dev_id == dev_id && e.ctx == ctx && e.stream == st) {
-                if (e.ptr != nullptr && e.bytes >= needed_bytes) {
-                    return e.ptr;
+    for (;;) {
+        std::shared_ptr<RawopsScratchEntry> entry;
+        {
+            std::lock_guard<std::mutex> lk(g_rawops_ws_mu);
+            for (const auto& e : g_rawops_ws_cache) {
+                if (e->dev_id == dev_id && e->ctx == ctx && e->stream == st) {
+                    entry = e;
+                    break;
                 }
-                void* new_ptr = nullptr;
-                if (aclrtMalloc(&new_ptr, target_bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
-                    return nullptr;
-                }
-                old_to_free = e.ptr;
-                e.ptr = new_ptr;
-                e.bytes = target_bytes;
-                result_ptr = new_ptr;
-                break;
+            }
+            if (!entry) {
+                entry = std::make_shared<RawopsScratchEntry>();
+                entry->dev_id = dev_id;
+                entry->ctx = ctx;
+                entry->stream = st;
+                g_rawops_ws_cache.push_back(entry);
             }
         }
-        if (result_ptr == nullptr) {
+
+        std::unique_lock<std::mutex> submit_lk(entry->submit_mu);
+        if (entry->retired) {
+            // Concurrently retired by release_*_scratch(); retry lookup to get/create live entry.
+            continue;
+        }
+
+        if (entry->ptr == nullptr || entry->bytes < needed_bytes) {
             void* new_ptr = nullptr;
             if (aclrtMalloc(&new_ptr, target_bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
-                return nullptr;
+                return lease;
             }
-            g_rawops_ws_cache.push_back(RawopsScratchEntry{dev_id, ctx, st, new_ptr, target_bytes});
-            result_ptr = new_ptr;
+            if (entry->ptr != nullptr) {
+                // Ensure in-flight kernels on `st` finished reading the old buffer before replacing.
+                // If synchronize or free fails, retain the existing entry intact for caller retry.
+                if (aclrtSynchronizeStream(st) != ACL_SUCCESS) {
+                    (void)aclrtFree(new_ptr);
+                    return lease;
+                }
+                if (aclrtFree(entry->ptr) != ACL_SUCCESS) {
+                    (void)aclrtFree(new_ptr);
+                    return lease;
+                }
+            }
+            entry->ptr = new_ptr;
+            entry->bytes = target_bytes;
         }
+
+        lease.ptr = entry->ptr;
+        lease.entry = std::move(entry);
+        lease.lock = std::move(submit_lk);
+        return lease;
     }
-    // Synchronize the owning stream outside the global mutex before freeing the replaced buffer
-    // so in-flight kernels on `st` complete safely without blocking other streams.
-    if (old_to_free != nullptr) {
-        (void)aclrtSynchronizeStream(st);
-        (void)aclrtFree(old_to_free);
+}
+
+inline int32_t release_scratch_entry(const std::shared_ptr<RawopsScratchEntry>& entry) {
+    if (!entry) return 0;
+    std::lock_guard<std::mutex> submit_lk(entry->submit_mu);
+    if (entry->retired) return 0;
+    if (entry->ptr != nullptr) {
+        if (aclrtSynchronizeStream(entry->stream) != ACL_SUCCESS) {
+            return -1;
+        }
+        if (aclrtFree(entry->ptr) != ACL_SUCCESS) {
+            return -1;
+        }
+        entry->ptr = nullptr;
+        entry->bytes = 0;
     }
-    return result_ptr;
+    std::lock_guard<std::mutex> cache_lk(g_rawops_ws_mu);
+    entry->retired = true;
+    auto it = std::find(g_rawops_ws_cache.begin(), g_rawops_ws_cache.end(), entry);
+    if (it != g_rawops_ws_cache.end()) {
+        g_rawops_ws_cache.erase(it);
+    }
+    return 0;
 }
 
 struct HcDownPlan {
@@ -148,6 +202,7 @@ inline HcDownPlan select_hc_down_plan(
     int32_t M, int32_t N, int32_t K, int32_t max_aic, uint32_t flags)
 {
     HcDownPlan p{};
+    if ((flags & ~RAWOPS_910C_HC_DOWN_FLAG_VALID_MASK) != 0u) return p;
     if (M <= 0 || M > 48 || N <= 0 || N > 384 || K < 64 || K > 65535) return p;
     if ((N & 31) != 0 || (K & 31) != 0) return p;
     int32_t cap = (max_aic > 0) ? max_aic : 24;
@@ -422,10 +477,11 @@ int32_t rawops_910c_hc_down_act_bf16_ex(
     if (!plan.valid) return -1;
 
     auto st = reinterpret_cast<aclrtStream>(stream);
+    RawopsScratchLease scratch_lease{};
     void* ws_ptr = nullptr;
     if (ws != nullptr) {
-        // Explicit caller workspace (must be exclusive per concurrent stream).
-        // Verify capacity against actual split count; fall back to split=2 if permitted.
+        // Explicit caller workspace (caller owns exclusive stream/thread synchronization).
+        // Verify capacity against raw byte requirement; fall back to split=2 if permitted.
         size_t raw_needed = static_cast<size_t>(plan.n_splits) * static_cast<size_t>(M) *
                             static_cast<size_t>(N) * sizeof(float);
         if (ws_bytes < raw_needed) {
@@ -443,94 +499,98 @@ int32_t rawops_910c_hc_down_act_bf16_ex(
         }
         ws_ptr = ws;
     } else {
-        ws_ptr = rawops_get_stream_scratch(plan.ws_bytes, st);
-        if (!ws_ptr) return -1;
+        scratch_lease = rawops_acquire_stream_scratch(plan.ws_bytes, st);
+        if (!scratch_lease.ptr) return -1;
+        ws_ptr = scratch_lease.ptr;
     }
 
     int32_t cap = (max_aic > 0) ? max_aic : 24;
     void* a_mut = const_cast<void*>(a);
     void* b_mut = const_cast<void*>(b_nz);
     const bool is_b_nt = (flags & RAWOPS_910C_HC_DOWN_FLAG_B_NT) != 0;
+    aclError launch_err = ACL_SUCCESS;
 
     // Preserve exact legacy splitk2_nz_t kernel for strict default path (BN=32, split=2, trans_b=1)
     if (!is_b_nt && plan.bn == 32 && plan.n_splits == 2) {
         if (M <= 16) {
-            ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk2_16x32_k1280_nz_t)(
-                static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K);
+            launch_err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk2_16x32_k1280_nz_t)(
+                static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K));
         } else if (M <= 32) {
-            ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk2_32x32_k1280_nz_t)(
-                static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K);
+            launch_err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk2_32x32_k1280_nz_t)(
+                static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K));
         } else {
-            ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk2_48x32_k1280_nz_t)(
-                static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K);
+            launch_err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk2_48x32_k1280_nz_t)(
+                static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K));
         }
+        if (launch_err != ACL_SUCCESS) return -1;
         int32_t aiv_cap = cap * 2;
         uint32_t aiv_grid = static_cast<uint32_t>(M < aiv_cap ? M : aiv_cap);
-        ACLRT_LAUNCH_KERNEL(raw_910c_aiv_splitk2_hc_down_act)(
-            aiv_grid, st, ws_ptr, low_out, inj_out, M, N, hc_low);
-        return 0;
+        launch_err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_aiv_splitk2_hc_down_act)(
+            aiv_grid, st, ws_ptr, low_out, inj_out, M, N, hc_low));
+        return (launch_err == ACL_SUCCESS) ? 0 : -1;
     }
 
     if (is_b_nt) {
         if (plan.bn == 48) {
             if (M <= 16) {
-                ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk_16x48_k1280_nz_nt)(
-                    static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K, plan.n_splits);
+                launch_err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk_16x48_k1280_nz_nt)(
+                    static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K, plan.n_splits));
             } else if (M <= 32) {
-                ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk_32x48_k1280_nz_nt)(
-                    static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K, plan.n_splits);
+                launch_err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk_32x48_k1280_nz_nt)(
+                    static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K, plan.n_splits));
             } else {
-                ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk_48x48_k1024_nz_nt)(
-                    static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K, plan.n_splits);
+                launch_err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk_48x48_k1024_nz_nt)(
+                    static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K, plan.n_splits));
             }
         } else {
             if (M <= 16) {
-                ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk_16x32_k1280_nz_nt)(
-                    static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K, plan.n_splits);
+                launch_err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk_16x32_k1280_nz_nt)(
+                    static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K, plan.n_splits));
             } else if (M <= 32) {
-                ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk_32x32_k1280_nz_nt)(
-                    static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K, plan.n_splits);
+                launch_err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk_32x32_k1280_nz_nt)(
+                    static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K, plan.n_splits));
             } else {
-                ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk_48x32_k1280_nz_nt)(
-                    static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K, plan.n_splits);
+                launch_err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk_48x32_k1280_nz_nt)(
+                    static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K, plan.n_splits));
             }
         }
     } else {
         if (plan.bn == 48) {
             if (M <= 16) {
-                ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk_16x48_k1280_nz_t)(
-                    static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K, plan.n_splits);
+                launch_err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk_16x48_k1280_nz_t)(
+                    static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K, plan.n_splits));
             } else if (M <= 32) {
-                ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk_32x48_k1280_nz_t)(
-                    static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K, plan.n_splits);
+                launch_err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk_32x48_k1280_nz_t)(
+                    static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K, plan.n_splits));
             } else {
-                ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk_48x48_k1024_nz_t)(
-                    static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K, plan.n_splits);
+                launch_err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk_48x48_k1024_nz_t)(
+                    static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K, plan.n_splits));
             }
         } else {
             if (M <= 16) {
-                ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk_16x32_k1280_nz_t)(
-                    static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K, plan.n_splits);
+                launch_err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk_16x32_k1280_nz_t)(
+                    static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K, plan.n_splits));
             } else if (M <= 32) {
-                ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk_32x32_k1280_nz_t)(
-                    static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K, plan.n_splits);
+                launch_err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk_32x32_k1280_nz_t)(
+                    static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K, plan.n_splits));
             } else {
-                ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk_48x32_k1280_nz_t)(
-                    static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K, plan.n_splits);
+                launch_err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_splitk_48x32_k1280_nz_t)(
+                    static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K, plan.n_splits));
             }
         }
     }
+    if (launch_err != ACL_SUCCESS) return -1;
 
     int32_t aiv_cap = cap * 2;
     uint32_t aiv_grid = static_cast<uint32_t>(M < aiv_cap ? M : aiv_cap);
     if (plan.n_splits == 2) {
-        ACLRT_LAUNCH_KERNEL(raw_910c_aiv_splitk2_hc_down_act)(
-            aiv_grid, st, ws_ptr, low_out, inj_out, M, N, hc_low);
+        launch_err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_aiv_splitk2_hc_down_act)(
+            aiv_grid, st, ws_ptr, low_out, inj_out, M, N, hc_low));
     } else {
-        ACLRT_LAUNCH_KERNEL(raw_910c_aiv_splitk_hc_down_act)(
-            aiv_grid, st, ws_ptr, low_out, inj_out, M, N, hc_low, plan.n_splits);
+        launch_err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_aiv_splitk_hc_down_act)(
+            aiv_grid, st, ws_ptr, low_out, inj_out, M, N, hc_low, plan.n_splits));
     }
-    return 0;
+    return (launch_err == ACL_SUCCESS) ? 0 : -1;
 }
 
 int32_t rawops_910c_hc_down_act_bf16(
@@ -560,53 +620,44 @@ int32_t rawops_910c_release_stream_scratch(void* stream) {
     int32_t dev_id = 0;
     if (aclrtGetDevice(&dev_id) != ACL_SUCCESS || dev_id < 0) return -1;
     aclrtContext ctx = nullptr;
-    (void)aclrtGetCurrentContext(&ctx);
+    if (aclrtGetCurrentContext(&ctx) != ACL_SUCCESS) return -1;
     auto st = reinterpret_cast<aclrtStream>(stream);
 
-    void* to_free = nullptr;
+    std::shared_ptr<RawopsScratchEntry> target;
     {
         std::lock_guard<std::mutex> lk(g_rawops_ws_mu);
-        for (size_t i = 0; i < g_rawops_ws_cache.size(); ++i) {
-            auto& e = g_rawops_ws_cache[i];
-            if (e.dev_id == dev_id && e.ctx == ctx && e.stream == st) {
-                to_free = e.ptr;
-                g_rawops_ws_cache.erase(g_rawops_ws_cache.begin() + static_cast<ptrdiff_t>(i));
+        for (const auto& e : g_rawops_ws_cache) {
+            if (e->dev_id == dev_id && e->ctx == ctx && e->stream == st) {
+                target = e;
                 break;
             }
         }
     }
-    if (to_free != nullptr) {
-        (void)aclrtSynchronizeStream(st);
-        (void)aclrtFree(to_free);
-    }
-    return 0;
+    return release_scratch_entry(target);
 }
 
 int32_t rawops_910c_release_device_scratch(void) {
     int32_t dev_id = 0;
     if (aclrtGetDevice(&dev_id) != ACL_SUCCESS || dev_id < 0) return -1;
     aclrtContext ctx = nullptr;
-    (void)aclrtGetCurrentContext(&ctx);
+    if (aclrtGetCurrentContext(&ctx) != ACL_SUCCESS) return -1;
 
-    std::vector<RawopsScratchEntry> victims;
+    std::vector<std::shared_ptr<RawopsScratchEntry>> targets;
     {
         std::lock_guard<std::mutex> lk(g_rawops_ws_mu);
-        for (auto it = g_rawops_ws_cache.begin(); it != g_rawops_ws_cache.end(); ) {
-            if (it->dev_id == dev_id && it->ctx == ctx) {
-                victims.push_back(*it);
-                it = g_rawops_ws_cache.erase(it);
-            } else {
-                ++it;
+        for (const auto& e : g_rawops_ws_cache) {
+            if (e->dev_id == dev_id && e->ctx == ctx) {
+                targets.push_back(e);
             }
         }
     }
-    for (const auto& v : victims) {
-        if (v.ptr != nullptr) {
-            (void)aclrtSynchronizeStream(v.stream);
-            (void)aclrtFree(v.ptr);
+    int32_t rc = 0;
+    for (const auto& entry : targets) {
+        if (release_scratch_entry(entry) != 0) {
+            rc = -1;
         }
     }
-    return 0;
+    return rc;
 }
 
 }  // extern "C"

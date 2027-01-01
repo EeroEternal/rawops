@@ -14,15 +14,18 @@ extern "C" {
 
 // Flags for rawops_910c_hc_down_act_bf16_ex and rawops_910c_hc_down_act_workspace_bytes:
 //   B_NT          : b_nz is FRACTAL_NZ trans_b=0 [N/16, K/16, 16, 16] (contiguous K-bursts)
-//   DYNAMIC_SPLIT : opt-in dynamic Split-K > 2 to saturate AIC cores (e.g. N=288 -> BN=48xsplit=4,
-//                   N=64/128/192/256 -> BN=32xsplit=12/6/4/3). Note: FP32 K-accumulation order
-//                   differs from split=2; omit this flag for strict split=2 bit-exact parity.
+//   DYNAMIC_SPLIT : opt-in dynamic Split-K > 2 for N >= 256 to saturate AIC cores (e.g.
+//                   N=256 -> BN=32xsplit=3, N=288 -> BN=48xsplit=4); N < 256 stays at split=2
+//                   because smaller N is launch-shadowed on 910C. Note: FP32 K-accumulation
+//                   order differs from split=2; omit this flag for strict split=2 bit-exact parity.
 //   STRICT_WS     : if explicit ws != nullptr has ws_bytes < needed, return -2 instead of
 //                   falling back to split=2.
+// Unknown flag bits are rejected (workspace query returns 0, _ex returns -1).
 #define RAWOPS_910C_HC_DOWN_FLAG_NONE          0u
 #define RAWOPS_910C_HC_DOWN_FLAG_B_NT          (1u << 0)
 #define RAWOPS_910C_HC_DOWN_FLAG_DYNAMIC_SPLIT (1u << 1)
 #define RAWOPS_910C_HC_DOWN_FLAG_STRICT_WS     (1u << 2)
+#define RAWOPS_910C_HC_DOWN_FLAG_VALID_MASK    (RAWOPS_910C_HC_DOWN_FLAG_B_NT | RAWOPS_910C_HC_DOWN_FLAG_DYNAMIC_SPLIT | RAWOPS_910C_HC_DOWN_FLAG_STRICT_WS)
 
 int32_t rawops_910c_abi_version(void);
 
@@ -76,8 +79,10 @@ int32_t rawops_910c_hc_down_act_bf16(
     int32_t max_aic,
     void* stream);
 
-// ABI v4: Query required workspace bytes (512B-aligned) for rawops_910c_hc_down_act_bf16_ex.
-// Returns 0 if (M, N, K, max_aic, flags) is invalid/unsupported.
+// ABI v4: Query recommended workspace bytes (512B-aligned) for rawops_910c_hc_down_act_bf16_ex.
+// Note: rawops_910c_hc_down_act_bf16_ex accepts any explicit ws_bytes >= raw n_splits*M*N*4
+// (for ABI v3 compatibility); allocating the returned 512B-aligned recommendation is preferred.
+// Returns 0 if (M, N, K, max_aic, flags) is invalid/unsupported (including unknown flag bits).
 size_t rawops_910c_hc_down_act_workspace_bytes(
     int32_t M,
     int32_t N,
@@ -87,10 +92,13 @@ size_t rawops_910c_hc_down_act_workspace_bytes(
 
 // ABI v4: Extended HC Down Activation with explicit ws_bytes validation, trans_b=0 NZ support,
 // and opt-in dynamic Split-K (RAWOPS_910C_HC_DOWN_FLAG_DYNAMIC_SPLIT).
-//   - If ws != nullptr: caller owns exclusive stream lifetime; if ws_bytes < needed, falls back
+//   - If ws != nullptr: caller owns exclusive stream/thread lifetime (must externally synchronize
+//     concurrent launches sharing `ws`). If ws_bytes < raw needed (n_splits*M*N*4), falls back
 //     to split=2 when ws_bytes >= 2*M*N*4 and STRICT_WS is unset, otherwise returns -2.
-//   - If ws == nullptr: uses thread-safe per-(device, context, stream) internal scratch cache.
-// Returns 0 on success, -1 on invalid args/launch failure, -2 on insufficient explicit ws_bytes.
+//   - If ws == nullptr: uses thread-safe per-(device, context, stream) internal scratch cache with
+//     a per-entry submission lease spanning scratch lookup/growth through both Cube and AIV launches
+//     (serializing same-stream host callers and release_*_scratch calls without blocking other streams).
+// Returns 0 on success, -1 on invalid args/unknown flags/launch or ACL failure, -2 on insufficient explicit ws_bytes.
 int32_t rawops_910c_hc_down_act_bf16_ex(
     const void* a,
     const void* b_nz,
@@ -106,8 +114,10 @@ int32_t rawops_910c_hc_down_act_bf16_ex(
     uint32_t flags,
     void* stream);
 
-// ABI v4: Synchronize and release cached internal scratchpad for a stream (or all streams on the
-// current device/context) before destroying streams or resetting ACL contexts.
+// ABI v4: Wait for any in-flight internal-scratch submission on the stream, synchronize the stream,
+// and release cached internal scratchpad for a stream (or all streams on the current device/context)
+// before destroying streams or resetting ACL contexts. If synchronization or free fails, the entry
+// is retained intact so callers may retry, and -1 is returned.
 int32_t rawops_910c_release_stream_scratch(void* stream);
 int32_t rawops_910c_release_device_scratch(void);
 

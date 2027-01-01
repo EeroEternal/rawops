@@ -127,6 +127,7 @@ if(RAWOPS_BUILD_BENCH)
         rawops_910c
         ascendcl
         runtime
+        pthread
         ${CMAKE_DL_LIBS}
     )
     target_compile_options(rawops_910c_test_hc_down PRIVATE -O3)

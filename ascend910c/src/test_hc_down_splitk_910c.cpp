@@ -7,11 +7,13 @@
 #include "rawops/rawops_910c.h"
 #include "acl/acl.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -191,11 +193,15 @@ int main() {
         int32_t rc_fb = rawops_910c_hc_down_act_bf16_ex(
             dA, dB, dLow, dInj, dWs, s2_bytes, M, N, K, hc_low, 24,
             RAWOPS_910C_HC_DOWN_FLAG_DYNAMIC_SPLIT, s0);
+        size_t ws_bad_flag = rawops_910c_hc_down_act_workspace_bytes(M, N, K, 24, 1u << 16);
+        int32_t rc_bad_flag = rawops_910c_hc_down_act_bf16_ex(
+            dA, dB, dLow, dInj, dWs, s2_bytes, M, N, K, hc_low, 24, 1u << 16, s0);
         CHECK_ACL(aclrtSynchronizeStream(s0));
-        std::printf("  ws_bytes contract: strict_under=%d (expect -2), tiny=%d (expect -2), fallback=%d (expect 0)\n",
-                    rc_strict, rc_tiny, rc_fb);
-        if (rc_strict != -2 || rc_tiny != -2 || rc_fb != 0) {
-            std::fprintf(stderr, "FAIL: ws_bytes contract mismatch!\n");
+        std::printf("  ws_bytes/flags contract: strict_under=%d (-2), tiny=%d (-2), fallback=%d (0), "
+                    "unknown_flag_ws=%zu (0), unknown_flag_rc=%d (-1)\n",
+                    rc_strict, rc_tiny, rc_fb, ws_bad_flag, rc_bad_flag);
+        if (rc_strict != -2 || rc_tiny != -2 || rc_fb != 0 || ws_bad_flag != 0 || rc_bad_flag != -1) {
+            std::fprintf(stderr, "FAIL: ws_bytes/flags contract mismatch!\n");
             return 1;
         }
         aclrtFree(dA); aclrtFree(dB); aclrtFree(dLow); aclrtFree(dInj); aclrtFree(dWs);
@@ -265,23 +271,25 @@ int main() {
         auto d_dt_v3_lo  = compare_bf16(lo_dt, lo_v3);
         auto d_dt_v3_in  = compare_bf16(in_dt, in_v3);
         auto d_dnt_dt_lo = compare_bf16(lo_dnt, lo_dt);
+        auto d_dnt_dt_in = compare_bf16(in_dnt, in_dt);
         auto d_dnt_v3_lo = compare_bf16(lo_dnt, lo_v3);
         auto d_dnt_v3_in = compare_bf16(in_dnt, in_v3);
 
         std::printf("  M=%2d N=%3d K=%5d | v3_vs_cpu(lo max=%.4f) | nt2_vs_v3(lo=%d in=%d diff) | "
-                    "dynT_vs_v3(lo ulp=%d abs=%.4f, in ulp=%d) | dynNT_vs_v3(lo ulp=%d abs=%.4f, in ulp=%d) | dynNT_vs_dynT(diff=%d)\n",
+                    "dynT_vs_v3(lo ulp=%d abs=%.4f, in ulp=%d) | dynNT_vs_v3(lo ulp=%d abs=%.4f, in ulp=%d) | dynNT_vs_dynT(lo=%d in=%d)\n",
                     c.M, c.N, c.K, d_v3_cpu_lo.max_abs,
                     d_nt2_v3_lo.mismatches, d_nt2_v3_in.mismatches,
                     d_dt_v3_lo.max_ulp, d_dt_v3_lo.max_abs, d_dt_v3_in.max_ulp,
                     d_dnt_v3_lo.max_ulp, d_dnt_v3_lo.max_abs, d_dnt_v3_in.max_ulp,
-                    d_dnt_dt_lo.mismatches);
+                    d_dnt_dt_lo.mismatches, d_dnt_dt_in.mismatches);
 
         if (d_nt2_v3_lo.mismatches != 0 || d_nt2_v3_in.mismatches != 0) {
             std::fprintf(stderr, "FAIL: split=2 B_NT not 0-ULP bit-exact vs v3!\n");
             return 1;
         }
-        if (d_dnt_dt_lo.mismatches != 0) {
-            std::fprintf(stderr, "FAIL: dyn B_NT not 0-ULP bit-exact vs dyn B_T!\n");
+        if (d_dnt_dt_lo.mismatches != 0 || d_dnt_dt_in.mismatches != 0) {
+            std::fprintf(stderr, "FAIL: dyn B_NT not 0-ULP bit-exact vs dyn B_T (lo=%d, in=%d)!\n",
+                         d_dnt_dt_lo.mismatches, d_dnt_dt_in.mismatches);
             return 1;
         }
         if (d_dnt_v3_lo.max_abs > 0.05f || d_dnt_v3_in.max_abs > 0.05f || d_v3_cpu_lo.max_abs > 0.05f) {
@@ -322,14 +330,24 @@ int main() {
 
         // Golden single-stream outputs
         std::vector<uint16_t> goldLoA(Ma * hca), goldInA(Ma * 4), goldLoB(Mb * hcb), goldInB(Mb * 4);
-        rawops_910c_hc_down_act_bf16_ex(
-            dAa, dBa, dLowA, dInjA, nullptr, 0, Ma, Na, Ka, hca, 24,
-            RAWOPS_910C_HC_DOWN_FLAG_B_NT | RAWOPS_910C_HC_DOWN_FLAG_DYNAMIC_SPLIT, s0);
+        CHECK_ACL(aclrtMemset(dLowA, goldLoA.size() * 2, 0, goldLoA.size() * 2));
+        CHECK_ACL(aclrtMemset(dInjA, goldInA.size() * 2, 0, goldInA.size() * 2));
+        if (rawops_910c_hc_down_act_bf16_ex(
+                dAa, dBa, dLowA, dInjA, nullptr, 0, Ma, Na, Ka, hca, 24,
+                RAWOPS_910C_HC_DOWN_FLAG_B_NT | RAWOPS_910C_HC_DOWN_FLAG_DYNAMIC_SPLIT, s0) != 0) {
+            std::fprintf(stderr, "FAIL: golden A launch failed!\n");
+            return 1;
+        }
         CHECK_ACL(aclrtSynchronizeStream(s0));
         CHECK_ACL(aclrtMemcpy(goldLoA.data(), goldLoA.size() * 2, dLowA, goldLoA.size() * 2, ACL_MEMCPY_DEVICE_TO_HOST));
         CHECK_ACL(aclrtMemcpy(goldInA.data(), goldInA.size() * 2, dInjA, goldInA.size() * 2, ACL_MEMCPY_DEVICE_TO_HOST));
 
-        rawops_910c_hc_down_act_bf16(dAb, dBb, dLowB, dInjB, nullptr, Mb, Nb, Kb, hcb, 24, s1);
+        CHECK_ACL(aclrtMemset(dLowB, goldLoB.size() * 2, 0, goldLoB.size() * 2));
+        CHECK_ACL(aclrtMemset(dInjB, goldInB.size() * 2, 0, goldInB.size() * 2));
+        if (rawops_910c_hc_down_act_bf16(dAb, dBb, dLowB, dInjB, nullptr, Mb, Nb, Kb, hcb, 24, s1) != 0) {
+            std::fprintf(stderr, "FAIL: golden B launch failed!\n");
+            return 1;
+        }
         CHECK_ACL(aclrtSynchronizeStream(s1));
         CHECK_ACL(aclrtMemcpy(goldLoB.data(), goldLoB.size() * 2, dLowB, goldLoB.size() * 2, ACL_MEMCPY_DEVICE_TO_HOST));
         CHECK_ACL(aclrtMemcpy(goldInB.data(), goldInB.size() * 2, dInjB, goldInB.size() * 2, ACL_MEMCPY_DEVICE_TO_HOST));
@@ -338,12 +356,22 @@ int main() {
         std::vector<uint16_t> curLoA(Ma * hca), curInA(Ma * 4), curLoB(Mb * hcb), curInB(Mb * 4);
         int32_t total_bad = 0;
         for (int iter = 0; iter < 200; ++iter) {
+            CHECK_ACL(aclrtMemsetAsync(dLowA, goldLoA.size() * 2, 0, goldLoA.size() * 2, s0));
+            CHECK_ACL(aclrtMemsetAsync(dInjA, goldInA.size() * 2, 0, goldInA.size() * 2, s0));
+            CHECK_ACL(aclrtMemsetAsync(dLowB, goldLoB.size() * 2, 0, goldLoB.size() * 2, s1));
+            CHECK_ACL(aclrtMemsetAsync(dInjB, goldInB.size() * 2, 0, goldInB.size() * 2, s1));
             // Queue 4 back-to-back launches on both streams concurrently before syncing
             for (int rep = 0; rep < 4; ++rep) {
-                rawops_910c_hc_down_act_bf16_ex(
-                    dAa, dBa, dLowA, dInjA, nullptr, 0, Ma, Na, Ka, hca, 24,
-                    RAWOPS_910C_HC_DOWN_FLAG_B_NT | RAWOPS_910C_HC_DOWN_FLAG_DYNAMIC_SPLIT, s0);
-                rawops_910c_hc_down_act_bf16(dAb, dBb, dLowB, dInjB, nullptr, Mb, Nb, Kb, hcb, 24, s1);
+                if (rawops_910c_hc_down_act_bf16_ex(
+                        dAa, dBa, dLowA, dInjA, nullptr, 0, Ma, Na, Ka, hca, 24,
+                        RAWOPS_910C_HC_DOWN_FLAG_B_NT | RAWOPS_910C_HC_DOWN_FLAG_DYNAMIC_SPLIT, s0) != 0) {
+                    std::fprintf(stderr, "FAIL: dual-stream s0 launch failed at iter=%d!\n", iter);
+                    return 1;
+                }
+                if (rawops_910c_hc_down_act_bf16(dAb, dBb, dLowB, dInjB, nullptr, Mb, Nb, Kb, hcb, 24, s1) != 0) {
+                    std::fprintf(stderr, "FAIL: dual-stream s1 launch failed at iter=%d!\n", iter);
+                    return 1;
+                }
             }
             CHECK_ACL(aclrtSynchronizeStream(s0));
             CHECK_ACL(aclrtSynchronizeStream(s1));
@@ -360,14 +388,76 @@ int main() {
         }
         std::printf("  PASS: 200 x 4 dual-stream concurrent launches (ws=nullptr), 0 corrupted elements!\n");
 
-        // Also test default stream (nullptr) + scratch release hooks
-        rawops_910c_hc_down_act_bf16(dAb, dBb, dLowB, dInjB, nullptr, Mb, Nb, Kb, hcb, 24, nullptr);
+        // Multi-thread SAME-stream concurrent submission + interleaved release stress test
+        {
+            aclrtContext main_ctx = nullptr;
+            CHECK_ACL(aclrtGetCurrentContext(&main_ctx));
+            std::atomic<int> mt_fail{0};
+            auto worker = [&](bool is_a) {
+                if (aclrtSetCurrentContext(main_ctx) != ACL_SUCCESS) {
+                    mt_fail.store(1);
+                    return;
+                }
+                for (int i = 0; i < 40; ++i) {
+                    int32_t rc = is_a
+                        ? rawops_910c_hc_down_act_bf16_ex(
+                              dAa, dBa, dLowA, dInjA, nullptr, 0, Ma, Na, Ka, hca, 24,
+                              RAWOPS_910C_HC_DOWN_FLAG_B_NT | RAWOPS_910C_HC_DOWN_FLAG_DYNAMIC_SPLIT, s0)
+                        : rawops_910c_hc_down_act_bf16(dAb, dBb, dLowB, dInjB, nullptr, Mb, Nb, Kb, hcb, 24, s0);
+                    if (rc != 0) {
+                        mt_fail.store(2);
+                        return;
+                    }
+                    if ((i % 10) == 9) {
+                        if (rawops_910c_release_stream_scratch(s0) != 0) {
+                            mt_fail.store(3);
+                            return;
+                        }
+                    }
+                }
+            };
+            CHECK_ACL(aclrtMemset(dLowA, goldLoA.size() * 2, 0, goldLoA.size() * 2));
+            CHECK_ACL(aclrtMemset(dInjA, goldInA.size() * 2, 0, goldInA.size() * 2));
+            CHECK_ACL(aclrtMemset(dLowB, goldLoB.size() * 2, 0, goldLoB.size() * 2));
+            CHECK_ACL(aclrtMemset(dInjB, goldInB.size() * 2, 0, goldInB.size() * 2));
+            std::thread t0(worker, true);
+            std::thread t1(worker, false);
+            t0.join();
+            t1.join();
+            CHECK_ACL(aclrtSynchronizeStream(s0));
+            CHECK_ACL(aclrtMemcpy(curLoA.data(), curLoA.size() * 2, dLowA, curLoA.size() * 2, ACL_MEMCPY_DEVICE_TO_HOST));
+            CHECK_ACL(aclrtMemcpy(curInA.data(), curInA.size() * 2, dInjA, curInA.size() * 2, ACL_MEMCPY_DEVICE_TO_HOST));
+            CHECK_ACL(aclrtMemcpy(curLoB.data(), curLoB.size() * 2, dLowB, curLoB.size() * 2, ACL_MEMCPY_DEVICE_TO_HOST));
+            CHECK_ACL(aclrtMemcpy(curInB.data(), curInB.size() * 2, dInjB, curInB.size() * 2, ACL_MEMCPY_DEVICE_TO_HOST));
+            int32_t mt_bad = compare_bf16(curLoA, goldLoA).mismatches + compare_bf16(curInA, goldInA).mismatches
+                           + compare_bf16(curLoB, goldLoB).mismatches + compare_bf16(curInB, goldInB).mismatches;
+            if (mt_fail.load() != 0 || mt_bad != 0) {
+                std::fprintf(stderr, "FAIL: same-stream multi-thread stress failed (rc=%d, bad=%d)!\n",
+                             mt_fail.load(), mt_bad);
+                return 1;
+            }
+            std::printf("  PASS: 2-thread same-stream concurrent launches + interleaved release, 0 corrupted elements!\n");
+        }
+
+        // Also test default stream (nullptr) + scratch release hooks (zero outputs first!)
+        CHECK_ACL(aclrtMemset(dLowB, goldLoB.size() * 2, 0, goldLoB.size() * 2));
+        CHECK_ACL(aclrtMemset(dInjB, goldInB.size() * 2, 0, goldInB.size() * 2));
+        if (rawops_910c_hc_down_act_bf16(dAb, dBb, dLowB, dInjB, nullptr, Mb, Nb, Kb, hcb, 24, nullptr) != 0) {
+            std::fprintf(stderr, "FAIL: default-stream launch failed!\n");
+            return 1;
+        }
         CHECK_ACL(aclrtSynchronizeStream(nullptr));
+        CHECK_ACL(aclrtMemcpy(curLoB.data(), curLoB.size() * 2, dLowB, curLoB.size() * 2, ACL_MEMCPY_DEVICE_TO_HOST));
+        CHECK_ACL(aclrtMemcpy(curInB.data(), curInB.size() * 2, dInjB, curInB.size() * 2, ACL_MEMCPY_DEVICE_TO_HOST));
+        if (compare_bf16(curLoB, goldLoB).mismatches != 0 || compare_bf16(curInB, goldInB).mismatches != 0) {
+            std::fprintf(stderr, "FAIL: default-stream output mismatch!\n");
+            return 1;
+        }
         if (rawops_910c_release_stream_scratch(s0) != 0 || rawops_910c_release_device_scratch() != 0) {
             std::fprintf(stderr, "FAIL: scratch release failed!\n");
             return 1;
         }
-        std::printf("  PASS: stream/device scratch release lifecycle verified!\n");
+        std::printf("  PASS: default-stream parity & stream/device scratch release lifecycle verified!\n");
         aclrtFree(dAa); aclrtFree(dBa); aclrtFree(dLowA); aclrtFree(dInjA);
         aclrtFree(dAb); aclrtFree(dBb); aclrtFree(dLowB); aclrtFree(dInjB);
     }
