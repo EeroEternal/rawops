@@ -320,7 +320,8 @@ typedef struct rawops_q4_gdn_decode_fused_desc_t {
 //          1 <= n_k <= n_v <= 32, (n_v % n_k) == 0,
 //          conv_dim >= (2 * n_k + n_v) * 128, conv_dim <= 1048576, (conv_dim & 15) == 0,
 //          proj_dim >= conv_dim + n_v * 128 + 2 * n_v, proj_dim <= INT32_MAX / 2, (proj_dim & 15) == 0,
-//          max_aic >= 0 (0 defaults to 24; > 24 clamps to 24), max_aiv >= 0, flags == 0.
+//          max_aic >= 0 (0 defaults to target build's AIC count; > target AIC clamps to it,
+//          query rawops_get_info().aic_cores), max_aiv >= 0, flags == 0.
 //        - ws must be 64-byte aligned with ws_bytes >= grid * 384 KiB (returns -2 if too small).
 //        - Preconditions: qsl_i32[0..num_seqs] is monotonically non-decreasing with qsl_i32[0] == 0
 //          and qsl_i32[num_seqs] == num_rows; all non-empty sequences (qsl_i32[s+1] > qsl_i32[s])
@@ -417,7 +418,8 @@ typedef struct rawops_q4_qsa_gqa_desc_t {
 //        - 0 <= num_rows <= INT32_MAX - 16 (0 is a no-op after descriptor validation),
 //          1 <= Hq <= 16, 1 <= max_pages <= INT32_MAX / 16, 1 <= num_splits <= 64,
 //          0 <= max_sparse_blks <= INT32_MAX - 128,
-//          max_aic >= 0 (0 defaults to 24; > 24 clamps to 24), max_aiv >= 0.
+//          max_aic >= 0 (0 defaults to target build's AIC count; > target AIC clamps to it,
+//          query rawops_get_info().aic_cores), max_aiv >= 0.
 //        - When num_splits > 1, num_rows * Hq <= INT32_MAX - 48 and
 //          ceil(num_rows / q_group) * num_splits <= INT32_MAX.
 //        - flags in {0, RAWOPS_Q4_QSA_CUBE_GROUP_Q}. RAWOPS_Q4_QSA_CUBE_GROUP_Q packs
@@ -517,7 +519,8 @@ typedef struct rawops_q4_qsa_sparse_idx_desc_t {
 //        - 0 <= num_rows <= INT32_MAX - 48 (0 is a no-op after validation),
 //          1 <= max_pages <= INT32_MAX / 4, 1 <= max_blks <= INT32_MAX - 511,
 //          1 <= topk_blks <= 512, topk_blks <= max_blks,
-//          max_aic >= 0 (0 defaults to 24; > 24 clamps to 24), max_aiv >= 0.
+//          max_aic >= 0 (0 defaults to target build's AIC count; > target AIC clamps to it,
+//          query rawops_get_info().aic_cores), max_aiv >= 0.
 //        - flags in {0, RAWOPS_Q4_IDX_CUBE_GROUP_Q}. RAWOPS_Q4_IDX_CUBE_GROUP_Q packs up to 16
 //          consecutive same-sequence rows per Mmad(64, 128, 128) tile (ideal for prefill).
 //        - ws must be 64-byte aligned with ws_bytes >= grid * 128 KiB (returns -2 if too small).

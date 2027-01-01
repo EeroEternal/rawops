@@ -128,7 +128,8 @@ int32_t rawops_910c_release_device_scratch(void);
 // Supported decode/verify regime:
 //   1 <= T <= 128, 1 <= top_k <= 16, T * top_k <= 1024, 1 <= E_loc <= 128,
 //   H % 256 == 0 (H <= 4096), I % 128 == 0, (2*I) % 256 == 0, I <= 1024, max_slots >= 256.
-//   max_aic >= 0 (0 defaults to 24, values > 24 are clamped to 24); Stage 1 AIV capacity
+//   max_aic >= 0 (0 defaults to target build's AIC core count, values above it are clamped;
+//   query rawops_get_info().aic_cores, e.g. 24 on 910C / 20 on 910B3/B4); Stage 1 AIV capacity
 //   requires (2 * cap * 8) >= min(256, min(T * top_k, E_loc + (T * top_k - 1) / 16)).
 //   When has_shared != 0, both shared_partial and shared_gate must be non-null.
 int32_t rawops_910c_moe_w8a8(
