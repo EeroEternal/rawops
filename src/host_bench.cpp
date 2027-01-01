@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+#include "sm120_dispatch.hpp"
+
 namespace {
 
 using CUdeviceptr = uint64_t;
@@ -26,12 +28,14 @@ using CUstream = void*;
 using CUevent = void*;
 
 constexpr int CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8;
+constexpr int CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 16;
 
 struct CudaDriver {
     void* lib = nullptr;
     CUresult (*cuInit)(unsigned int) = nullptr;
     CUresult (*cuDeviceGet)(CUdevice*, int) = nullptr;
     CUresult (*cuDeviceGetName)(char*, int, CUdevice) = nullptr;
+    CUresult (*cuDeviceGetAttribute)(int*, int, CUdevice) = nullptr;
     CUresult (*cuDevicePrimaryCtxRetain)(CUcontext*, CUdevice) = nullptr;
     CUresult (*cuCtxSetCurrent)(CUcontext) = nullptr;
     CUresult (*cuMemAlloc)(CUdeviceptr*, size_t) = nullptr;
@@ -75,6 +79,7 @@ struct CudaDriver {
         cuInit = sym<decltype(cuInit)>("cuInit");
         cuDeviceGet = sym<decltype(cuDeviceGet)>("cuDeviceGet");
         cuDeviceGetName = sym<decltype(cuDeviceGetName)>("cuDeviceGetName");
+        cuDeviceGetAttribute = sym<decltype(cuDeviceGetAttribute)>("cuDeviceGetAttribute");
         cuDevicePrimaryCtxRetain = sym<decltype(cuDevicePrimaryCtxRetain)>("cuDevicePrimaryCtxRetain");
         cuCtxSetCurrent = sym<decltype(cuCtxSetCurrent)>("cuCtxSetCurrent");
         cuMemAlloc = sym<decltype(cuMemAlloc)>("cuMemAlloc_v2");
@@ -158,22 +163,48 @@ std::vector<uint8_t> read_binary(const char* path) {
 struct Accuracy {
     double cos_sim;
     float max_abs;
+    bool has_nonfinite;
+    uint8_t _pad[3] = {};
 };
 
 Accuracy compare_bf16(const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
+    if (a.size() != b.size()) return {0.0, 0.0f, true};
     double dot = 0.0, na = 0.0, nb = 0.0;
     float max_abs = 0.0f;
+    bool has_nonfinite = false;
     for (size_t i = 0; i < a.size(); ++i) {
         float x = bf16_to_f32(a[i]);
         float y = bf16_to_f32(b[i]);
+        if (!std::isfinite(x) || !std::isfinite(y)) {
+            has_nonfinite = true;
+            continue;
+        }
         dot += static_cast<double>(x) * static_cast<double>(y);
         na += static_cast<double>(x) * static_cast<double>(x);
         nb += static_cast<double>(y) * static_cast<double>(y);
         float d = std::fabs(x - y);
         if (d > max_abs) max_abs = d;
     }
+    if (has_nonfinite) {
+        return {0.0, max_abs, true};
+    }
+    if (na == 0.0 && nb == 0.0) {
+        return {1.0, max_abs, false};
+    }
+    if (na == 0.0 || nb == 0.0) {
+        // One-sided zero norm (e.g., all-zero output vs non-zero ref) must fail!
+        return {0.0, max_abs, false};
+    }
     double denom = std::sqrt(na) * std::sqrt(nb);
-    return {denom > 0.0 ? dot / denom : 1.0, max_abs};
+    double cos_sim = (std::isfinite(denom) && denom > 0.0) ? (dot / denom) : 0.0;
+    if (!std::isfinite(cos_sim)) {
+        return {0.0, max_abs, true};
+    }
+    return {cos_sim, max_abs, false};
+}
+
+inline bool accuracy_ok(const Accuracy& acc, double min_cos = 0.9999) {
+    return !acc.has_nonfinite && std::isfinite(acc.cos_sim) && acc.cos_sim >= min_cos;
 }
 
 // Measure median GPU kernel latency (us) with L2 cache flush before each timed run
@@ -239,6 +270,8 @@ int main(int argc, char** argv) {
     cu_check(cu.cuDeviceGet(&dev, dev_id), "cuDeviceGet");
     char name[128] = {};
     cu_check(cu.cuDeviceGetName(name, sizeof(name), dev), "cuDeviceGetName");
+    int sm_count = 156;
+    cu_check(cu.cuDeviceGetAttribute(&sm_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev), "cuDeviceGetAttribute(SM)");
 
     CUcontext ctx = nullptr;
     cu_check(cu.cuDevicePrimaryCtxRetain(&ctx, dev), "cuDevicePrimaryCtxRetain");
@@ -253,8 +286,11 @@ int main(int argc, char** argv) {
 
     CUfunction fn_l1 = nullptr;
     CUfunction fn_l2_m1 = nullptr, fn_l2_m6 = nullptr, fn_l2_m16 = nullptr, fn_l2_gen = nullptr;
-    CUfunction fn_l3_64 = nullptr, fn_l3_128 = nullptr;
-    CUfunction fn_l3_sk = nullptr, fn_sk_reduce = nullptr;
+    CUfunction fn_l3_64 = nullptr, fn_l3_32x64 = nullptr, fn_l3_64x32 = nullptr, fn_l3_128 = nullptr;
+    CUfunction fn_l3_sk = nullptr, fn_l3_sk64 = nullptr, fn_sk_reduce = nullptr;
+    CUfunction fn_wsk_16_8_256 = nullptr, fn_wsk_16_8_128 = nullptr;
+    CUfunction fn_wsk_16_16_256 = nullptr, fn_wsk_16_16_128 = nullptr;
+    CUfunction fn_wsk_16_32_128 = nullptr, fn_wsk_32_8_256 = nullptr;
 
     cu_check(cu.cuModuleGetFunction(&fn_l1, mod, "gemm_l1_tiled"), "get l1");
     cu_check(cu.cuModuleGetFunction(&fn_l2_m1, mod, "gemm_l2_decode_gemv_m1"), "get l2_m1");
@@ -262,17 +298,44 @@ int main(int argc, char** argv) {
     cu_check(cu.cuModuleGetFunction(&fn_l2_m16, mod, "gemm_l2_decode_gemv_m16"), "get l2_m16");
     cu_check(cu.cuModuleGetFunction(&fn_l2_gen, mod, "gemm_l2_decode_gemv_generic"), "get l2_gen");
     cu_check(cu.cuModuleGetFunction(&fn_l3_64, mod, "gemm_l3_mma_64x64"), "get l3_64");
+    cu_check(cu.cuModuleGetFunction(&fn_l3_32x64, mod, "gemm_l3_mma_32x64"), "get l3_32x64");
+    cu_check(cu.cuModuleGetFunction(&fn_l3_64x32, mod, "gemm_l3_mma_64x32"), "get l3_64x32");
     cu_check(cu.cuModuleGetFunction(&fn_l3_128, mod, "gemm_l3_mma_128x128"), "get l3_128");
     cu_check(cu.cuModuleGetFunction(&fn_l3_sk, mod, "gemm_l3_mma_splitk_16x64"), "get l3_sk");
+    cu_check(cu.cuModuleGetFunction(&fn_l3_sk64, mod, "gemm_l3_mma_splitk_64x64"), "get l3_sk64");
     cu_check(cu.cuModuleGetFunction(&fn_sk_reduce, mod, "splitk_reduce_bf16"), "get sk_reduce");
+    cu_check(cu.cuModuleGetFunction(&fn_wsk_16_8_256, mod, "gemm_l3_warp_splitk_n16_m8_k256_s6"), "get wsk_16_8_256");
+    cu_check(cu.cuModuleGetFunction(&fn_wsk_16_8_128, mod, "gemm_l3_warp_splitk_n16_m8_k128_s5"), "get wsk_16_8_128");
+    cu_check(cu.cuModuleGetFunction(&fn_wsk_16_16_256, mod, "gemm_l3_warp_splitk_n16_m16_k256_s5"), "get wsk_16_16_256");
+    cu_check(cu.cuModuleGetFunction(&fn_wsk_16_16_128, mod, "gemm_l3_warp_splitk_n16_m16_k128_s4"), "get wsk_16_16_128");
+    cu_check(cu.cuModuleGetFunction(&fn_wsk_16_32_128, mod, "gemm_l3_warp_splitk_n16_m32_k128_s5"), "get wsk_16_32_128");
+    cu_check(cu.cuModuleGetFunction(&fn_wsk_32_8_256, mod, "gemm_l3_warp_splitk_n32_m8_k256_s4"), "get wsk_32_8_256");
 
-    // Enable >48KB dynamic shared memory for L3 128x128x64x3 (96 KB)
+    // Enable >48KB dynamic shared memory for L3 & Warp Split-K kernels (SM120 supports up to 99 KB)
     constexpr unsigned int smem_l3_64 = 3 * (64 * 64 + 64 * 64) * 2;     // 48 KB
+    constexpr unsigned int smem_l3_32x64 = 3 * (32 * 64 + 64 * 64) * 2;  // 36 KB
+    constexpr unsigned int smem_l3_64x32 = 3 * (64 * 64 + 32 * 64) * 2;  // 36 KB
     constexpr unsigned int smem_l3_128 = 3 * (128 * 64 + 128 * 64) * 2;  // 96 KB
     constexpr unsigned int smem_l3_sk = 3 * (16 * 64 + 64 * 64) * 2;     // 30 KB
+    constexpr unsigned int smem_wsk_16_8_256 = rawops::sm120::warp_splitk_smem_bytes(16, 8, 256, 6);
+    constexpr unsigned int smem_wsk_16_8_128 = rawops::sm120::warp_splitk_smem_bytes(16, 8, 128, 5);
+    constexpr unsigned int smem_wsk_16_16_256 = rawops::sm120::warp_splitk_smem_bytes(16, 16, 256, 5);
+    constexpr unsigned int smem_wsk_16_16_128 = rawops::sm120::warp_splitk_smem_bytes(16, 16, 128, 4);
+    constexpr unsigned int smem_wsk_16_32_128 = rawops::sm120::warp_splitk_smem_bytes(16, 32, 128, 5);
+    constexpr unsigned int smem_wsk_32_8_256 = rawops::sm120::warp_splitk_smem_bytes(32, 8, 256, 4);
+
     cu_check(cu.cuFuncSetAttribute(fn_l3_64, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem_l3_64), "smem 64");
+    cu_check(cu.cuFuncSetAttribute(fn_l3_32x64, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem_l3_32x64), "smem 32x64");
+    cu_check(cu.cuFuncSetAttribute(fn_l3_64x32, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem_l3_64x32), "smem 64x32");
     cu_check(cu.cuFuncSetAttribute(fn_l3_128, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem_l3_128), "smem 128");
     cu_check(cu.cuFuncSetAttribute(fn_l3_sk, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem_l3_sk), "smem sk");
+    cu_check(cu.cuFuncSetAttribute(fn_l3_sk64, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem_l3_64), "smem sk64");
+    cu_check(cu.cuFuncSetAttribute(fn_wsk_16_8_256, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem_wsk_16_8_256), "smem wsk_16_8_256");
+    cu_check(cu.cuFuncSetAttribute(fn_wsk_16_8_128, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem_wsk_16_8_128), "smem wsk_16_8_128");
+    cu_check(cu.cuFuncSetAttribute(fn_wsk_16_16_256, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem_wsk_16_16_256), "smem wsk_16_16_256");
+    cu_check(cu.cuFuncSetAttribute(fn_wsk_16_16_128, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem_wsk_16_16_128), "smem wsk_16_16_128");
+    cu_check(cu.cuFuncSetAttribute(fn_wsk_16_32_128, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem_wsk_16_32_128), "smem wsk_16_32_128");
+    cu_check(cu.cuFuncSetAttribute(fn_wsk_32_8_256, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem_wsk_32_8_256), "smem wsk_32_8_256");
 
     CublasRef ref;
     ref.load(ref_so_path);
@@ -284,7 +347,8 @@ int main(int argc, char** argv) {
 
     std::printf("====================================================================================================\n");
     std::printf("FTLC -fdlopen Pure C++23 GEMM Benchmark (Zero PyTorch / Zero Python / Zero Triton)\n");
-    std::printf("GPU %d: %s | Shape: C[M, %d] = A[M, %d] @ B[%d, %d]^T (BF16 in/out, FP32 acc)\n", dev_id, name, N, K, N, K);
+    std::printf("GPU %d: %s (%d SMs) | Shape: C[M, %d] = A[M, %d] @ B[%d, %d]^T (BF16 in/out, FP32 acc)\n",
+                dev_id, name, sm_count, N, K, N, K);
     std::printf("L2 Cache Flush: 128 MiB before every timed iteration (cold-weight realistic LLM latency)\n");
     std::printf("====================================================================================================\n");
 
@@ -312,7 +376,28 @@ int main(int argc, char** argv) {
     cu_check(cu.cuMemcpyHtoD(dA, hA.data(), hA.size() * 2), "HtoD A");
     cu_check(cu.cuMemcpyHtoD(dB, hB.data(), hB.size() * 2), "HtoD B");
 
-    const int Ms[] = {1, 6, 16, 48, 192, 1024, 4096};
+    // Map DispatchPlan::KernelId -> CUfunction
+    auto get_fn = [&](rawops::sm120::KernelId id) -> CUfunction {
+        using rawops::sm120::KernelId;
+        switch (id) {
+            case KernelId::L2_GEMV_M1:          return fn_l2_m1;
+            case KernelId::WSK_N16_M8_K256_S6:  return fn_wsk_16_8_256;
+            case KernelId::WSK_N16_M8_K128_S5:  return fn_wsk_16_8_128;
+            case KernelId::WSK_N16_M16_K256_S5: return fn_wsk_16_16_256;
+            case KernelId::WSK_N16_M16_K128_S4: return fn_wsk_16_16_128;
+            case KernelId::WSK_N16_M32_K128_S5: return fn_wsk_16_32_128;
+            case KernelId::WSK_N32_M8_K256_S4:  return fn_wsk_32_8_256;
+            case KernelId::L3_SPLITK_16x64:     return fn_l3_sk;
+            case KernelId::L3_SPLITK_64x64:     return fn_l3_sk64;
+            case KernelId::L3_MMA_64x32:        return fn_l3_64x32;
+            case KernelId::L3_MMA_32x64:        return fn_l3_32x64;
+            case KernelId::L3_MMA_64x64:        return fn_l3_64;
+            case KernelId::L3_MMA_128x128:      return fn_l3_128;
+        }
+        return fn_l3_64;
+    };
+
+    const int Ms[] = {1, 6, 8, 16, 32, 48, 192, 1024, 4096};
     for (int M : Ms) {
         std::printf("\n--- M = %d, N = %d, K = %d ---\n", M, N, K);
         int n_val = N, k_val = K, m_val = M;
@@ -333,7 +418,7 @@ int main(int argc, char** argv) {
 
         int iters = (M <= 192) ? 40 : 20;
         double lt_us = bench_us(cu, stream, dL2, l2_bytes, 5, iters, launch_lt);
-        print_row("cuBLASLt (BF16 ref)", M, N, K, lt_us, {1.0, 0.0f}, lt_us);
+        print_row("cuBLASLt (BF16 ref)", M, N, K, lt_us, {1.0, 0.0f, false}, lt_us);
 
         // Also test cuBLAS GemmEx
         auto launch_cublas = [&]() {
@@ -379,6 +464,48 @@ int main(int argc, char** argv) {
             print_row("L2 Decode GEMV (4W)", M, N, K, l2_us, compare_bf16(hOut, hRef), lt_us);
         }
 
+        // 2a. L3-WarpSplitK (Single-Launch PTX, M <= 32, ZERO dPartial, ZERO 2nd launch!)
+        if (M <= 8) {
+            auto run_wsk = [&](const char* label, CUfunction fn, unsigned int gx, unsigned int bx, unsigned int sm) {
+                auto launch = [&]() {
+                    cu_check(cu.cuLaunchKernel(fn, gx, 1, 1, bx, 1, 1, sm, stream, params, nullptr), label);
+                };
+                cu_check(cu.cuMemsetD8Async(dC, 0, c_elems * 2, stream), "zero C");
+                launch();
+                cu_check(cu.cuStreamSynchronize(stream), "sync wsk");
+                cu_check(cu.cuMemcpyDtoH(hOut.data(), dC, c_elems * 2), "DtoH wsk");
+                double us = bench_us(cu, stream, dL2, l2_bytes, 5, iters, launch);
+                print_row(label, M, N, K, us, compare_bf16(hOut, hRef), lt_us);
+            };
+            run_wsk("WSK 16x8 k256 s6", fn_wsk_16_8_256, N / 16, 224, smem_wsk_16_8_256);
+            run_wsk("WSK 16x8 k128 s5", fn_wsk_16_8_128, N / 16, 224, smem_wsk_16_8_128);
+            run_wsk("WSK 32x8 k256 s4", fn_wsk_32_8_256, N / 32, 224, smem_wsk_32_8_256);
+        } else if (M <= 16) {
+            auto run_wsk = [&](const char* label, CUfunction fn, unsigned int gx, unsigned int bx, unsigned int sm) {
+                auto launch = [&]() {
+                    cu_check(cu.cuLaunchKernel(fn, gx, 1, 1, bx, 1, 1, sm, stream, params, nullptr), label);
+                };
+                cu_check(cu.cuMemsetD8Async(dC, 0, c_elems * 2, stream), "zero C");
+                launch();
+                cu_check(cu.cuStreamSynchronize(stream), "sync wsk");
+                cu_check(cu.cuMemcpyDtoH(hOut.data(), dC, c_elems * 2), "DtoH wsk");
+                double us = bench_us(cu, stream, dL2, l2_bytes, 5, iters, launch);
+                print_row(label, M, N, K, us, compare_bf16(hOut, hRef), lt_us);
+            };
+            run_wsk("WSK 16x16 k256 s5", fn_wsk_16_16_256, N / 16, 256, smem_wsk_16_16_256);
+            run_wsk("WSK 16x16 k128 s4", fn_wsk_16_16_128, N / 16, 256, smem_wsk_16_16_128);
+        } else if (M <= 32) {
+            auto launch = [&]() {
+                cu_check(cu.cuLaunchKernel(fn_wsk_16_32_128, N / 16, 1, 1, 256, 1, 1, smem_wsk_16_32_128, stream, params, nullptr), "wsk 16x32");
+            };
+            cu_check(cu.cuMemsetD8Async(dC, 0, c_elems * 2, stream), "zero C");
+            launch();
+            cu_check(cu.cuStreamSynchronize(stream), "sync wsk 16x32");
+            cu_check(cu.cuMemcpyDtoH(hOut.data(), dC, c_elems * 2), "DtoH wsk 16x32");
+            double us = bench_us(cu, stream, dL2, l2_bytes, 5, iters, launch);
+            print_row("WSK 16x32 k128 s5", M, N, K, us, compare_bf16(hOut, hRef), lt_us);
+        }
+
         // 2b. L3-SplitK: FlashInfer-style Small/Medium-M Split-K Tensor Core MMA (16x64)
         if (M <= 192) {
             int split_k = (M <= 16) ? 16 : (M <= 48) ? 8 : 2;
@@ -398,6 +525,60 @@ int main(int argc, char** argv) {
             cu_check(cu.cuMemcpyDtoH(hOut.data(), dC, c_elems * 2), "DtoH l3_sk");
             double sk_us = bench_us(cu, stream, dL2, l2_bytes, 5, iters, launch_sk);
             print_row("L3 MMA 16x64 SplitK", M, N, K, sk_us, compare_bf16(hOut, hRef), lt_us);
+        }
+
+        // 2c. Medium-M candidates: 64x64 Split-K, 32x64 direct, 64x32 direct (for M in [32, 192])
+        if (M >= 32 && M <= 192) {
+            int sk_list_48[] = {4, 5};
+            int sk_list_192[] = {2, 3};
+            int* sk_arr = (M <= 64) ? sk_list_48 : sk_list_192;
+            for (int si = 0; si < 2; ++si) {
+                int split_k = sk_arr[si];
+                int elems = M * N;
+                void* sk_params[] = {&dA, &dB, &dPartial, &m_val, &n_val, &k_val, &split_k};
+                void* red_params[] = {&dPartial, &dC, &elems, &split_k};
+                auto launch_sk64 = [&]() {
+                    unsigned int gx = (N + 63) / 64;
+                    unsigned int gy = (M + 63) / 64;
+                    cu_check(cu.cuLaunchKernel(fn_l3_sk64, gx, gy, split_k, 128, 1, 1, smem_l3_64, stream, sk_params, nullptr), "l3_sk64");
+                    unsigned int red_blocks = (elems / 2 + 255) / 256;
+                    cu_check(cu.cuLaunchKernel(fn_sk_reduce, red_blocks, 1, 1, 256, 1, 1, 0, stream, red_params, nullptr), "sk64_red");
+                };
+                cu_check(cu.cuMemsetD8Async(dC, 0, c_elems * 2, stream), "zero C");
+                launch_sk64();
+                cu_check(cu.cuStreamSynchronize(stream), "sync l3_sk64");
+                cu_check(cu.cuMemcpyDtoH(hOut.data(), dC, c_elems * 2), "DtoH l3_sk64");
+                double us = bench_us(cu, stream, dL2, l2_bytes, 5, iters, launch_sk64);
+                char label[32];
+                std::snprintf(label, sizeof(label), "L3 64x64 SplitK=%d", split_k);
+                print_row(label, M, N, K, us, compare_bf16(hOut, hRef), lt_us);
+            }
+            {
+                auto launch_32x64 = [&]() {
+                    unsigned int gx = (N + 63) / 64;
+                    unsigned int gy = (M + 31) / 32;
+                    cu_check(cu.cuLaunchKernel(fn_l3_32x64, gx, gy, 1, 128, 1, 1, smem_l3_32x64, stream, params, nullptr), "l3_32x64");
+                };
+                cu_check(cu.cuMemsetD8Async(dC, 0, c_elems * 2, stream), "zero C");
+                launch_32x64();
+                cu_check(cu.cuStreamSynchronize(stream), "sync l3_32x64");
+                cu_check(cu.cuMemcpyDtoH(hOut.data(), dC, c_elems * 2), "DtoH l3_32x64");
+                double us = bench_us(cu, stream, dL2, l2_bytes, 5, iters, launch_32x64);
+                print_row("L3 MMA 32x64 (PTX)", M, N, K, us, compare_bf16(hOut, hRef), lt_us);
+            }
+            {
+                auto launch_64x32 = [&]() {
+                    unsigned int gx = (N + 31) / 32;
+                    unsigned int gy = (M + 63) / 64;
+                    cu_check(cu.cuLaunchKernel(fn_l3_64x32, gx, gy, 1, 128, 1, 1, smem_l3_64x32, stream, params, nullptr), "l3_64x32");
+                };
+                cu_check(cu.cuMemsetD8Async(dC, 0, c_elems * 2, stream), "zero C");
+                launch_64x32();
+                cu_check(cu.cuStreamSynchronize(stream), "sync l3_64x32");
+                cu_check(cu.cuMemcpyDtoH(hOut.data(), dC, c_elems * 2), "DtoH l3_64x32");
+                double us = bench_us(cu, stream, dL2, l2_bytes, 5, iters, launch_64x32);
+                print_row("L3 MMA 64x32 (PTX)", M, N, K, us, compare_bf16(hOut, hRef), lt_us);
+            }
         }
 
         // 3a. L3a: Hand-written PTX mma.sync 64x64x64 (3 stages, 48KB SMEM)
@@ -430,7 +611,166 @@ int main(int argc, char** argv) {
             print_row("L3 MMA 128x128 (PTX)", M, N, K, l3_128_us, compare_bf16(hOut, hRef), lt_us);
         }
 
+        // 4. Static C++ Dispatch (auto-selected plan from sm120_dispatch.hpp)
+        {
+            auto plan = rawops::sm120::select_sm120_plan(M, N, K, sm_count);
+            if (!plan.valid) {
+                std::fprintf(stderr, "FAIL: select_sm120_plan returned invalid for M=%d N=%d K=%d\n", M, N, K);
+                return 1;
+            }
+            CUfunction fn_auto = get_fn(plan.kernel);
+            int sk_auto = plan.split_k;
+            int elems_auto = M * N;
+            void* sk_params_auto[] = {&dA, &dB, &dPartial, &m_val, &n_val, &k_val, &sk_auto};
+            void* red_params_auto[] = {&dPartial, &dC, &elems_auto, &sk_auto};
+            auto launch_auto = [&]() {
+                if (plan.needs_reduce) {
+                    cu_check(cu.cuLaunchKernel(fn_auto, plan.gx, plan.gy, plan.gz,
+                                               plan.block_x, 1, 1, plan.smem_bytes, stream, sk_params_auto, nullptr), "auto_sk");
+                    unsigned int red_blocks = ((elems_auto + 1) / 2 + 255) / 256;
+                    cu_check(cu.cuLaunchKernel(fn_sk_reduce, red_blocks, 1, 1, 256, 1, 1, 0, stream, red_params_auto, nullptr), "auto_red");
+                } else {
+                    cu_check(cu.cuLaunchKernel(fn_auto, plan.gx, plan.gy, plan.gz,
+                                               plan.block_x, 1, 1, plan.smem_bytes, stream, params, nullptr), "auto");
+                }
+            };
+            cu_check(cu.cuMemsetD8Async(dC, 0, c_elems * 2, stream), "zero C");
+            launch_auto();
+            cu_check(cu.cuStreamSynchronize(stream), "sync auto");
+            cu_check(cu.cuMemcpyDtoH(hOut.data(), dC, c_elems * 2), "DtoH auto");
+            double auto_us = bench_us(cu, stream, dL2, l2_bytes, 5, iters, launch_auto);
+            char label[32];
+            if (plan.needs_reduce) {
+                std::snprintf(label, sizeof(label), "*AUTO %s sk=%d", plan.name, plan.split_k);
+            } else {
+                std::snprintf(label, sizeof(label), "*AUTO %s", plan.name);
+            }
+            auto acc_auto = compare_bf16(hOut, hRef);
+            print_row(label, M, N, K, auto_us, acc_auto, lt_us);
+            if (!accuracy_ok(acc_auto)) {
+                std::fprintf(stderr, "FAIL: auto dispatch accuracy drop cos=%.6f nonfinite=%d!\n",
+                             acc_auto.cos_sim, acc_auto.has_nonfinite ? 1 : 0);
+                return 1;
+            }
+        }
+
         ref.lt_plan_destroy(lt_plan);
+    }
+
+    // Static tactic validator & multi-shape generalization check
+    {
+        std::printf("\n====================================================================================================\n");
+        std::printf("SM120 Tactic Validator, Negative Contracts & Multi-Shape Static Dispatch Verification\n");
+        std::printf("====================================================================================================\n");
+        // Verify ptxas 13.0+ guard, div-by-zero safety, instantiated-tactic check, & preconditions
+        bool ok_val = true;
+        ok_val &= !rawops::sm120::validate_warp_splitk(0, 8, 256, 6, 8, 2048, 5120);   // bn == 0 safe
+        ok_val &= !rawops::sm120::validate_warp_splitk(16, 8, 0, 6, 8, 2048, 5120);    // bk == 0 safe
+        ok_val &= !rawops::sm120::validate_warp_splitk(32, 16, 256, 3, 8, 2048, 5120); // uninstantiated tactic rejected
+        ok_val &= !rawops::sm120::validate_warp_splitk(16, 8, 256, 6, 8, 2048, 512);   // K/BK == 2 rejected
+        ok_val &=  rawops::sm120::validate_warp_splitk(16, 8, 128, 5, 8, 2048, 512);   // BK=128 k_tiles=4 ok
+        ok_val &= !rawops::sm120::validate_warp_splitk(16, 8, 256, 6, 8, 2040, 5120);  // N%16 != 0 rejected
+        ok_val &= !rawops::sm120::validate_warp_splitk(32, 8, 256, 8, 8, 2048, 5120);  // >99KB SMEM rejected
+        // Verify select_sm120_plan negative contracts (odd N, K%8!=0, bad sm_count, M*N overflow)
+        ok_val &= !rawops::sm120::select_sm120_plan(3, 65, 5120, sm_count).valid;
+        ok_val &= !rawops::sm120::select_sm120_plan(32, 2048, 513, sm_count).valid;
+        ok_val &= !rawops::sm120::select_sm120_plan(16, 2048, 5120, 0).valid;
+        ok_val &= !rawops::sm120::select_sm120_plan(16, 2048, 5120, -4).valid;
+        ok_val &= !rawops::sm120::select_sm120_plan(100000, 100000, 5120, sm_count).valid;
+        ok_val &= !rawops::sm120::select_sm120_plan(1, 2, 2147483640, sm_count).valid; // K > INT_MAX - 64 rejected
+        // Verify compare_bf16 rejects all-zero vs non-zero and NaN
+        {
+            std::vector<uint16_t> z(4, 0);
+            std::vector<uint16_t> nz(4, f32_to_bf16(1.0f));
+            std::vector<uint16_t> nan_v(4, 0x7FC0u);
+            ok_val &= !accuracy_ok(compare_bf16(z, nz));
+            ok_val &= !accuracy_ok(compare_bf16(nz, z));
+            ok_val &= !accuracy_ok(compare_bf16(nan_v, nz));
+            ok_val &= !accuracy_ok(compare_bf16(nz, nan_v));
+            ok_val &=  accuracy_ok(compare_bf16(z, z));
+        }
+        if (!ok_val) {
+            std::fprintf(stderr, "FAIL: tactic validator / negative contract assertions failed!\n");
+            return 1;
+        }
+        std::printf("  PASS: validator, div-by-zero, instantiated-tactic, negative-shape & NaN/zero-norm guards\n");
+
+        struct ExtraShape { int M, N, K; };
+        const ExtraShape extra[] = {
+            {8,   2048, 512},   // exercises k_tiles==2 fallback from k256 -> k128
+            {8,   2048, 520},   // exercises K%8==0 but K%128!=0 fallback -> L3 SplitK 16x64
+            {16,  2048, 1032},  // exercises K%8==0 but K%128!=0 fallback -> L3 SplitK 16x64
+            {48,  2048, 520},   // exercises medium-M non-128-aligned K fallback -> L3 MMA 64x64
+            {6,   4096, 5120},  // wide N -> WSK 32x8 k256 s4
+            {16,  4096, 5120},  // M=16 wide N -> WSK 16x16 k256 s5
+            {48,  4096, 5120},  // medium M wide N -> 64x64 SplitK
+            {192, 4096, 5120},  // M=192 wide N
+            {8,   2048, 4096},  // K=4096 decode
+            {192, 2048, 4096},  // K=4096 M=192
+        };
+        for (const auto& s : extra) {
+            std::vector<uint16_t> eA(static_cast<size_t>(s.M) * s.K);
+            std::vector<uint16_t> eB(static_cast<size_t>(s.N) * s.K);
+            for (auto& x : eA) x = f32_to_bf16(next_f());
+            for (auto& x : eB) x = f32_to_bf16(next_f());
+            size_t ce = static_cast<size_t>(s.M) * s.N;
+            std::vector<uint16_t> eRef(ce), eOut(ce);
+            CUdeviceptr edA = 0, edB = 0, edC = 0, edRef = 0, edPart = 0;
+            cu_check(cu.cuMemAlloc(&edA, eA.size() * 2), "eA");
+            cu_check(cu.cuMemAlloc(&edB, eB.size() * 2), "eB");
+            cu_check(cu.cuMemAlloc(&edC, ce * 2), "eC");
+            cu_check(cu.cuMemAlloc(&edRef, ce * 2), "eRef");
+            cu_check(cu.cuMemcpyHtoD(edA, eA.data(), eA.size() * 2), "HtoD eA");
+            cu_check(cu.cuMemcpyHtoD(edB, eB.data(), eB.size() * 2), "HtoD eB");
+
+            void* lp = ref.lt_plan_create(ref_ctx, s.M, s.N, s.K);
+            auto run_lt = [&]() {
+                if (ref.lt_run(ref_ctx, lp, edA, edB, edRef, stream) != 0) std::exit(1);
+            };
+            run_lt();
+            cu_check(cu.cuStreamSynchronize(stream), "sync eLt");
+            cu_check(cu.cuMemcpyDtoH(eRef.data(), edRef, ce * 2), "DtoH eRef");
+            double e_lt_us = bench_us(cu, stream, dL2, l2_bytes, 5, 30, run_lt);
+
+            auto plan = rawops::sm120::select_sm120_plan(s.M, s.N, s.K, sm_count);
+            if (!plan.valid) { std::fprintf(stderr, "FAIL: invalid plan\n"); return 1; }
+            if (plan.needs_reduce) {
+                cu_check(cu.cuMemAlloc(&edPart, static_cast<size_t>(plan.split_k) * ce * sizeof(float)), "ePart");
+            }
+            CUfunction fn = get_fn(plan.kernel);
+            int mv = s.M, nv = s.N, kv = s.K, skv = plan.split_k, elv = static_cast<int>(ce);
+            void* p_dir[] = {&edA, &edB, &edC, &mv, &nv, &kv};
+            void* p_sk[] = {&edA, &edB, &edPart, &mv, &nv, &kv, &skv};
+            void* p_red[] = {&edPart, &edC, &elv, &skv};
+            auto run_auto = [&]() {
+                if (plan.needs_reduce) {
+                    cu_check(cu.cuLaunchKernel(fn, plan.gx, plan.gy, plan.gz,
+                                               plan.block_x, 1, 1, plan.smem_bytes, stream, p_sk, nullptr), "e_sk");
+                    unsigned int rb = ((elv + 1) / 2 + 255) / 256;
+                    cu_check(cu.cuLaunchKernel(fn_sk_reduce, rb, 1, 1, 256, 1, 1, 0, stream, p_red, nullptr), "e_red");
+                } else {
+                    cu_check(cu.cuLaunchKernel(fn, plan.gx, plan.gy, plan.gz,
+                                               plan.block_x, 1, 1, plan.smem_bytes, stream, p_dir, nullptr), "e_dir");
+                }
+            };
+            cu_check(cu.cuMemsetD8Async(edC, 0, ce * 2, stream), "zero eC");
+            run_auto();
+            cu_check(cu.cuStreamSynchronize(stream), "sync eAuto");
+            cu_check(cu.cuMemcpyDtoH(eOut.data(), edC, ce * 2), "DtoH eAuto");
+            double e_auto_us = bench_us(cu, stream, dL2, l2_bytes, 5, 30, run_auto);
+            auto acc = compare_bf16(eOut, eRef);
+            std::printf("  (%3d,%4d,%4d) %-18s sk=%d | Auto=%6.2fus vs Lt=%6.2fus (%5.1f%%) | cos=%.6f max=%.4f\n",
+                        s.M, s.N, s.K, plan.name, plan.split_k, e_auto_us, e_lt_us,
+                        (e_lt_us / e_auto_us) * 100.0, acc.cos_sim, acc.max_abs);
+            if (!accuracy_ok(acc)) {
+                std::fprintf(stderr, "FAIL: extra shape accuracy drop cos=%.6f nonfinite=%d!\n",
+                             acc.cos_sim, acc.has_nonfinite ? 1 : 0);
+                return 1;
+            }
+            ref.lt_plan_destroy(lp);
+            if (edPart) cu.cuMemFree(edPart);
+            cu.cuMemFree(edRef); cu.cuMemFree(edC); cu.cuMemFree(edB); cu.cuMemFree(edA);
+        }
     }
 
     // Measure pure CPU launch overhead (1000 async kernel launches)
