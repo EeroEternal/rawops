@@ -45,10 +45,10 @@ __aicore__ inline void raw_cube_moe_gmm_nt128(
     int32_t k_tiles = K / KT;
     int32_t total_tasks = num_groups * n_tiles;
 
-    int32_t tasks_per_core = (total_tasks + nblocks - 1) / nblocks;
-    int32_t t_beg = bid * tasks_per_core;
-    int32_t t_end = t_beg + tasks_per_core;
-    if (t_end > total_tasks) t_end = total_tasks;
+    int32_t base_tasks = total_tasks / nblocks;
+    int32_t rem_tasks = total_tasks % nblocks;
+    int32_t t_beg = bid * base_tasks + (bid < rem_tasks ? bid : rem_tasks);
+    int32_t t_end = t_beg + base_tasks + (bid < rem_tasks ? 1 : 0);
     if (t_beg >= t_end) return;
 
     AscendC::GlobalTensor<int8_t> xG, wG;
@@ -232,10 +232,10 @@ __aicore__ inline void raw_cube_moe_gmm_nt256(
     int32_t k_tiles = K / KT;
     int32_t total_tasks = num_groups * n_tiles;
 
-    int32_t tasks_per_core = (total_tasks + nblocks - 1) / nblocks;
-    int32_t t_beg = bid * tasks_per_core;
-    int32_t t_end = t_beg + tasks_per_core;
-    if (t_end > total_tasks) t_end = total_tasks;
+    int32_t base_tasks = total_tasks / nblocks;
+    int32_t rem_tasks = total_tasks % nblocks;
+    int32_t t_beg = bid * base_tasks + (bid < rem_tasks ? bid : rem_tasks);
+    int32_t t_end = t_beg + base_tasks + (bid < rem_tasks ? 1 : 0);
     if (t_beg >= t_end) return;
 
     AscendC::GlobalTensor<int8_t> xG, wG;
