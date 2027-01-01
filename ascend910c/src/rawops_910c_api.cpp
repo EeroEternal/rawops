@@ -81,9 +81,16 @@
 #include <vector>
 
 namespace {
+#define RAWOPS_CHECK_LAUNCH(...)                                          \
+    do {                                                                  \
+        if (static_cast<aclError>(__VA_ARGS__) != ACL_SUCCESS) return -1; \
+    } while (0)
+
 inline uint32_t rawops_grid(int32_t M, int32_t N, int32_t BM, int32_t BN, int32_t cap) {
-    int32_t tasks = ((M + BM - 1) / BM) * ((N + BN - 1) / BN);
-    return static_cast<uint32_t>(tasks < cap ? tasks : cap);
+    int64_t tasks = (static_cast<int64_t>(M) + BM - 1) / BM *
+                    ((static_cast<int64_t>(N) + BN - 1) / BN);
+    int64_t c = (cap > 0) ? cap : 24;
+    return static_cast<uint32_t>(tasks < c ? tasks : c);
 }
 
 constexpr size_t RAWOPS_SCRATCH_MIN_BYTES = 2 * 1024 * 1024;  // 2 MiB default floor per stream
@@ -319,114 +326,114 @@ int32_t rawops_910c_bf16_gemm_ex(
     void* b_mut = const_cast<void*>(b);
     auto st = reinterpret_cast<aclrtStream>(stream);
 
-    int32_t tasks_16 = ((M + 15) / 16) * ((N + 95) / 96);
-    int32_t tasks_48 = ((M + 47) / 48) * ((N + 95) / 96);
-    int32_t tasks_256 = ((M + 127) / 128) * ((N + 255) / 256);
-    int32_t tasks_128 = ((M + 127) / 128) * ((N + 127) / 128);
+    int64_t tasks_16 = ((static_cast<int64_t>(M) + 15) / 16) * ((static_cast<int64_t>(N) + 95) / 96);
+    int64_t tasks_48 = ((static_cast<int64_t>(M) + 47) / 48) * ((static_cast<int64_t>(N) + 95) / 96);
+    int64_t tasks_256 = ((static_cast<int64_t>(M) + 127) / 128) * ((static_cast<int64_t>(N) + 255) / 256);
+    int64_t tasks_128 = ((static_cast<int64_t>(M) + 127) / 128) * ((static_cast<int64_t>(N) + 127) / 128);
     bool use_256 = (N >= 256) && (M >= 128 || tasks_256 >= cap);
 
     if (b_is_nz) {
         if (trans_b != 0) {
             if (M <= 16) {
                 if (N <= 768) {
-                    ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x32_k1280_nz_t)(
-                        rawops_grid(M, N, 16, 32, cap), st, a_mut, b_mut, c, M, N, K);
+                    RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x32_k1280_nz_t)(
+                        rawops_grid(M, N, 16, 32, cap), st, a_mut, b_mut, c, M, N, K));
                 } else if (N <= 2304) {
-                    ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x96_k512_nz_t)(
-                        rawops_grid(M, N, 16, 96, cap), st, a_mut, b_mut, c, M, N, K);
+                    RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x96_k512_nz_t)(
+                        rawops_grid(M, N, 16, 96, cap), st, a_mut, b_mut, c, M, N, K));
                 } else {
-                    ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x112_k768_nz_t)(
-                        rawops_grid(M, N, 16, 112, cap), st, a_mut, b_mut, c, M, N, K);
+                    RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x112_k768_nz_t)(
+                        rawops_grid(M, N, 16, 112, cap), st, a_mut, b_mut, c, M, N, K));
                 }
             } else if (M <= 48 || (M <= 96 && N <= 768)) {
                 if (N <= 768) {
-                    ACLRT_LAUNCH_KERNEL(raw_910c_cube_48x32_k1280_nz_t)(
-                        rawops_grid(M, N, 48, 32, cap), st, a_mut, b_mut, c, M, N, K);
+                    RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_48x32_k1280_nz_t)(
+                        rawops_grid(M, N, 48, 32, cap), st, a_mut, b_mut, c, M, N, K));
                 } else if (N <= 2304) {
-                    ACLRT_LAUNCH_KERNEL(raw_910c_cube_48x96_k512_nz_t)(
-                        rawops_grid(M, N, 48, 96, cap), st, a_mut, b_mut, c, M, N, K);
+                    RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_48x96_k512_nz_t)(
+                        rawops_grid(M, N, 48, 96, cap), st, a_mut, b_mut, c, M, N, K));
                 } else {
-                    ACLRT_LAUNCH_KERNEL(raw_910c_cube_48x112_k512_nz_t)(
-                        rawops_grid(M, N, 48, 112, cap), st, a_mut, b_mut, c, M, N, K);
+                    RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_48x112_k512_nz_t)(
+                        rawops_grid(M, N, 48, 112, cap), st, a_mut, b_mut, c, M, N, K));
                 }
             } else if (use_256) {
-                ACLRT_LAUNCH_KERNEL(raw_910c_cube_128x256_k256_nz_t)(
-                    static_cast<uint32_t>(tasks_256 < cap ? tasks_256 : cap), st, a_mut, b_mut, c, M, N, K);
+                RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_128x256_k256_nz_t)(
+                    static_cast<uint32_t>(tasks_256 < cap ? tasks_256 : cap), st, a_mut, b_mut, c, M, N, K));
             } else {
-                ACLRT_LAUNCH_KERNEL(raw_910c_cube_128x128_k256_nz_t)(
-                    static_cast<uint32_t>(tasks_128 < cap ? tasks_128 : cap), st, a_mut, b_mut, c, M, N, K);
+                RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_128x128_k256_nz_t)(
+                    static_cast<uint32_t>(tasks_128 < cap ? tasks_128 : cap), st, a_mut, b_mut, c, M, N, K));
             }
             return 0;
         } else {
             if (M <= 16) {
                 if (N <= 768) {
-                    ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x32_k1280_nz_nt)(
-                        rawops_grid(M, N, 16, 32, cap), st, a_mut, b_mut, c, M, N, K);
+                    RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x32_k1280_nz_nt)(
+                        rawops_grid(M, N, 16, 32, cap), st, a_mut, b_mut, c, M, N, K));
                 } else if (N > 4096 && K <= 320) {
-                    ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x448_k320_nz_nt)(
-                        rawops_grid(M, N, 16, 448, cap), st, a_mut, b_mut, c, M, N, K);
+                    RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x448_k320_nz_nt)(
+                        rawops_grid(M, N, 16, 448, cap), st, a_mut, b_mut, c, M, N, K));
                 } else if (N > 2688 && K <= 384) {
-                    ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x224_k384_nz_nt)(
-                        rawops_grid(M, N, 16, 224, cap), st, a_mut, b_mut, c, M, N, K);
+                    RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x224_k384_nz_nt)(
+                        rawops_grid(M, N, 16, 224, cap), st, a_mut, b_mut, c, M, N, K));
                 } else if (N <= 2304) {
                     if (K > 512) {
-                        ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x96_k1024_nz_nt)(
-                            rawops_grid(M, N, 16, 96, cap), st, a_mut, b_mut, c, M, N, K);
+                        RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x96_k1024_nz_nt)(
+                            rawops_grid(M, N, 16, 96, cap), st, a_mut, b_mut, c, M, N, K));
                     } else {
-                        ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x96_k512_nz_nt)(
-                            rawops_grid(M, N, 16, 96, cap), st, a_mut, b_mut, c, M, N, K);
+                        RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x96_k512_nz_nt)(
+                            rawops_grid(M, N, 16, 96, cap), st, a_mut, b_mut, c, M, N, K));
                     }
                 } else if (K <= 768 && N <= 2688) {
-                    ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x112_k768_1w_nz_nt)(
-                        rawops_grid(M, N, 16, 112, cap), st, a_mut, b_mut, c, M, N, K);
+                    RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x112_k768_1w_nz_nt)(
+                        rawops_grid(M, N, 16, 112, cap), st, a_mut, b_mut, c, M, N, K));
                 } else if (K <= 768) {
-                    ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x112_k768_nz_nt)(
-                        rawops_grid(M, N, 16, 112, cap), st, a_mut, b_mut, c, M, N, K);
+                    RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x112_k768_nz_nt)(
+                        rawops_grid(M, N, 16, 112, cap), st, a_mut, b_mut, c, M, N, K));
                 } else {
-                    ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x112_k896_nz_nt)(
-                        rawops_grid(M, N, 16, 112, cap), st, a_mut, b_mut, c, M, N, K);
+                    RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x112_k896_nz_nt)(
+                        rawops_grid(M, N, 16, 112, cap), st, a_mut, b_mut, c, M, N, K));
                 }
             } else if (M <= 48 || (M <= 96 && N <= 768)) {
                 if (N <= 768) {
-                    ACLRT_LAUNCH_KERNEL(raw_910c_cube_48x32_k1280_nz_nt)(
-                        rawops_grid(M, N, 48, 32, cap), st, a_mut, b_mut, c, M, N, K);
+                    RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_48x32_k1280_nz_nt)(
+                        rawops_grid(M, N, 48, 32, cap), st, a_mut, b_mut, c, M, N, K));
                 } else if (N > 4096 && K <= 320 && M <= 32) {
-                    ACLRT_LAUNCH_KERNEL(raw_910c_cube_32x448_k320_nz_nt)(
-                        rawops_grid(M, N, 32, 448, cap), st, a_mut, b_mut, c, M, N, K);
+                    RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_32x448_k320_nz_nt)(
+                        rawops_grid(M, N, 32, 448, cap), st, a_mut, b_mut, c, M, N, K));
                 } else if (N > 2688 && K <= 384) {
                     if (M <= 32) {
-                        ACLRT_LAUNCH_KERNEL(raw_910c_cube_32x224_k384_nz_nt)(
-                            rawops_grid(M, N, 32, 224, cap), st, a_mut, b_mut, c, M, N, K);
+                        RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_32x224_k384_nz_nt)(
+                            rawops_grid(M, N, 32, 224, cap), st, a_mut, b_mut, c, M, N, K));
                     } else {
-                        ACLRT_LAUNCH_KERNEL(raw_910c_cube_48x224_k384_nz_nt)(
-                            rawops_grid(M, N, 48, 224, cap), st, a_mut, b_mut, c, M, N, K);
+                        RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_48x224_k384_nz_nt)(
+                            rawops_grid(M, N, 48, 224, cap), st, a_mut, b_mut, c, M, N, K));
                     }
                 } else if (N <= 2304) {
                     if (M <= 32) {
-                        ACLRT_LAUNCH_KERNEL(raw_910c_cube_32x96_k768_nz_nt)(
-                            rawops_grid(M, N, 32, 96, cap), st, a_mut, b_mut, c, M, N, K);
+                        RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_32x96_k768_nz_nt)(
+                            rawops_grid(M, N, 32, 96, cap), st, a_mut, b_mut, c, M, N, K));
                     } else {
-                        ACLRT_LAUNCH_KERNEL(raw_910c_cube_48x96_k512_nz_nt)(
-                            rawops_grid(M, N, 48, 96, cap), st, a_mut, b_mut, c, M, N, K);
+                        RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_48x96_k512_nz_nt)(
+                            rawops_grid(M, N, 48, 96, cap), st, a_mut, b_mut, c, M, N, K));
                     }
                 } else if (M <= 32) {
                     if (K <= 768 && N <= 2688) {
-                        ACLRT_LAUNCH_KERNEL(raw_910c_cube_32x112_k768_1w_nz_nt)(
-                            rawops_grid(M, N, 32, 112, cap), st, a_mut, b_mut, c, M, N, K);
+                        RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_32x112_k768_1w_nz_nt)(
+                            rawops_grid(M, N, 32, 112, cap), st, a_mut, b_mut, c, M, N, K));
                     } else {
-                        ACLRT_LAUNCH_KERNEL(raw_910c_cube_32x112_k768_nz_nt)(
-                            rawops_grid(M, N, 32, 112, cap), st, a_mut, b_mut, c, M, N, K);
+                        RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_32x112_k768_nz_nt)(
+                            rawops_grid(M, N, 32, 112, cap), st, a_mut, b_mut, c, M, N, K));
                     }
                 } else {
-                    ACLRT_LAUNCH_KERNEL(raw_910c_cube_48x112_k512_nz_nt)(
-                        rawops_grid(M, N, 48, 112, cap), st, a_mut, b_mut, c, M, N, K);
+                    RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_48x112_k512_nz_nt)(
+                        rawops_grid(M, N, 48, 112, cap), st, a_mut, b_mut, c, M, N, K));
                 }
             } else if (use_256) {
-                ACLRT_LAUNCH_KERNEL(raw_910c_cube_128x256_k256_nz_nt)(
-                    static_cast<uint32_t>(tasks_256 < cap ? tasks_256 : cap), st, a_mut, b_mut, c, M, N, K);
+                RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_128x256_k256_nz_nt)(
+                    static_cast<uint32_t>(tasks_256 < cap ? tasks_256 : cap), st, a_mut, b_mut, c, M, N, K));
             } else {
-                ACLRT_LAUNCH_KERNEL(raw_910c_cube_128x128_k256_nz_nt)(
-                    static_cast<uint32_t>(tasks_128 < cap ? tasks_128 : cap), st, a_mut, b_mut, c, M, N, K);
+                RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_128x128_k256_nz_nt)(
+                    static_cast<uint32_t>(tasks_128 < cap ? tasks_128 : cap), st, a_mut, b_mut, c, M, N, K));
             }
             return 0;
         }
@@ -434,31 +441,31 @@ int32_t rawops_910c_bf16_gemm_ex(
 
     if (trans_b != 0) {
         if (M <= 16) {
-            ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x96_k512)(
-                static_cast<uint32_t>(tasks_16 < cap ? tasks_16 : cap), st, a_mut, b_mut, c, M, N, K);
+            RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x96_k512)(
+                static_cast<uint32_t>(tasks_16 < cap ? tasks_16 : cap), st, a_mut, b_mut, c, M, N, K));
         } else if (M <= 48) {
-            ACLRT_LAUNCH_KERNEL(raw_910c_cube_48x96_k512)(
-                static_cast<uint32_t>(tasks_48 < cap ? tasks_48 : cap), st, a_mut, b_mut, c, M, N, K);
+            RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_48x96_k512)(
+                static_cast<uint32_t>(tasks_48 < cap ? tasks_48 : cap), st, a_mut, b_mut, c, M, N, K));
         } else if (use_256) {
-            ACLRT_LAUNCH_KERNEL(raw_910c_cube_128x256_k256)(
-                static_cast<uint32_t>(tasks_256 < cap ? tasks_256 : cap), st, a_mut, b_mut, c, M, N, K);
+            RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_128x256_k256)(
+                static_cast<uint32_t>(tasks_256 < cap ? tasks_256 : cap), st, a_mut, b_mut, c, M, N, K));
         } else {
-            ACLRT_LAUNCH_KERNEL(raw_910c_cube_128x128_k256)(
-                static_cast<uint32_t>(tasks_128 < cap ? tasks_128 : cap), st, a_mut, b_mut, c, M, N, K);
+            RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_128x128_k256)(
+                static_cast<uint32_t>(tasks_128 < cap ? tasks_128 : cap), st, a_mut, b_mut, c, M, N, K));
         }
     } else {
         if (M <= 16) {
-            ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x96_k512_nt)(
-                static_cast<uint32_t>(tasks_16 < cap ? tasks_16 : cap), st, a_mut, b_mut, c, M, N, K);
+            RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_16x96_k512_nt)(
+                static_cast<uint32_t>(tasks_16 < cap ? tasks_16 : cap), st, a_mut, b_mut, c, M, N, K));
         } else if (M <= 48) {
-            ACLRT_LAUNCH_KERNEL(raw_910c_cube_48x96_k512_nt)(
-                static_cast<uint32_t>(tasks_48 < cap ? tasks_48 : cap), st, a_mut, b_mut, c, M, N, K);
+            RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_48x96_k512_nt)(
+                static_cast<uint32_t>(tasks_48 < cap ? tasks_48 : cap), st, a_mut, b_mut, c, M, N, K));
         } else if (use_256) {
-            ACLRT_LAUNCH_KERNEL(raw_910c_cube_128x256_k256_nt)(
-                static_cast<uint32_t>(tasks_256 < cap ? tasks_256 : cap), st, a_mut, b_mut, c, M, N, K);
+            RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_128x256_k256_nt)(
+                static_cast<uint32_t>(tasks_256 < cap ? tasks_256 : cap), st, a_mut, b_mut, c, M, N, K));
         } else {
-            ACLRT_LAUNCH_KERNEL(raw_910c_cube_128x128_k256_nt)(
-                static_cast<uint32_t>(tasks_128 < cap ? tasks_128 : cap), st, a_mut, b_mut, c, M, N, K);
+            RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_cube_128x128_k256_nt)(
+                static_cast<uint32_t>(tasks_128 < cap ? tasks_128 : cap), st, a_mut, b_mut, c, M, N, K));
         }
     }
     return 0;
@@ -558,7 +565,7 @@ int32_t rawops_910c_hc_down_act_bf16_ex(
                 static_cast<uint32_t>(plan.grid), st, a_mut, b_mut, ws_ptr, M, N, K));
         }
         if (launch_err != ACL_SUCCESS) return -1;
-        int32_t aiv_cap = cap * 2;
+        int64_t aiv_cap = static_cast<int64_t>(cap) * 2LL;
         uint32_t aiv_grid = static_cast<uint32_t>(M < aiv_cap ? M : aiv_cap);
         launch_err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_aiv_splitk2_hc_down_act)(
             aiv_grid, st, ws_ptr, low_out, inj_out, M, N, hc_low));
@@ -616,7 +623,7 @@ int32_t rawops_910c_hc_down_act_bf16_ex(
     }
     if (launch_err != ACL_SUCCESS) return -1;
 
-    int32_t aiv_cap = cap * 2;
+    int64_t aiv_cap = static_cast<int64_t>(cap) * 2LL;
     uint32_t aiv_grid = static_cast<uint32_t>(M < aiv_cap ? M : aiv_cap);
     if (plan.n_splits == 2) {
         launch_err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_aiv_splitk2_hc_down_act)(
@@ -736,10 +743,20 @@ int32_t rawops_910c_moe_w8a8(
     if (H <= 0 || H > 4096 || (H & 255) != 0) return -1;
     if (I <= 0 || I > 1024 || (I & 127) != 0 || ((2 * I) & 255) != 0) return -1;
     if (max_slots < 256) return -1;
+    if (max_aic < 0) return -1;
 
-    int32_t cap = (max_aic > 0) ? max_aic : 24;
+    int32_t cap = (max_aic > 0) ? std::min(max_aic, 24) : 24;
+    // Stage 1 (raw_910c_aiv_moe_route_quant_zz) processes at most MAX_MY_SLOTS=8 slots per AIV.
+    // Worst-case active slots across E_loc local experts for n_hits = T * top_k:
+    //   num_slots <= min(256, min(n_hits, E_loc + (n_hits - 1) / 16))
+    // Enforce aiv_grid * 8 >= worst_slots so Stage 1 never drops any routed slot.
+    int64_t n_hits = static_cast<int64_t>(T) * static_cast<int64_t>(top_k);
+    int64_t worst_slots = std::min<int64_t>(
+        256, std::min<int64_t>(n_hits, static_cast<int64_t>(E_loc) + (n_hits - 1) / 16));
+    int64_t aiv_cores = static_cast<int64_t>(cap) * 2LL;
+    if (aiv_cores * 8LL < worst_slots) return -1;
     uint32_t aic_grid = static_cast<uint32_t>(cap);
-    uint32_t aiv_grid = static_cast<uint32_t>(cap * 2);
+    uint32_t aiv_grid = static_cast<uint32_t>(aiv_cores);
     auto st = reinterpret_cast<aclrtStream>(stream);
 
     void* x_m      = const_cast<void*>(x);
@@ -829,13 +846,13 @@ int32_t rawops_probe(const rawops_probe_desc_t* d, void* stream) {
 
     switch (d->mode) {
         case RAWOPS_PROBE_AIV_NOOP:
-            ACLRT_LAUNCH_KERNEL(raw_910c_aiv_noop)(blk, st, dst);
+            RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_aiv_noop)(blk, st, dst));
             return 0;
         case RAWOPS_PROBE_AIC_NOOP:
-            ACLRT_LAUNCH_KERNEL(raw_910c_aic_noop)(blk, st, dst);
+            RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_aic_noop)(blk, st, dst));
             return 0;
         case RAWOPS_PROBE_MIX_NOOP:
-            ACLRT_LAUNCH_KERNEL(raw_910c_mix_noop)(blk, st, dst);
+            RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_mix_noop)(blk, st, dst));
             return 0;
         case RAWOPS_PROBE_MIX_SYNCALL:
             // On Ascend 910C (dav-c220), SyncAll inside a MIX kernel without AIC payload
@@ -843,11 +860,11 @@ int32_t rawops_probe(const rawops_probe_desc_t* d, void* stream) {
             return -3;
         case RAWOPS_PROBE_AIV_HBM_COPY:
             if (!src || !dst || d->bytes == 0) return -2;
-            ACLRT_LAUNCH_KERNEL(raw_910c_aiv_hbm_copy)(blk, st, src, dst, d->bytes);
+            RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_aiv_hbm_copy)(blk, st, src, dst, d->bytes));
             return 0;
         case RAWOPS_PROBE_AIV_HBM_READ:
             if (!src || !dst || d->bytes == 0) return -2;
-            ACLRT_LAUNCH_KERNEL(raw_910c_aiv_hbm_read)(blk, st, src, dst, d->bytes);
+            RAWOPS_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_aiv_hbm_read)(blk, st, src, dst, d->bytes));
             return 0;
         default:
             return -3;

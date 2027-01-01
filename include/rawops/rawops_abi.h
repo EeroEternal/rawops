@@ -167,6 +167,8 @@ typedef struct rawops_p2p_ar_hc_rmsnorm_desc_t {
 
 // Constraints:
 //   - rawops_moe_w8a8: 1 <= T <= 128, 1 <= top_k <= 16, T * top_k <= 1024, 1 <= E_loc <= 128;
+//     max_aic >= 0 (0 = default 24, clamped to 24) and Stage 1 AIV capacity
+//     2 * cap * 8 >= min(256, min(T * top_k, E_loc + (T * top_k - 1) / 16));
 //     when RAWOPS_MOE_HAS_SHARED is set, both shared_partial and shared_gate must be non-null.
 //   - rawops_p2p_ar_hc_rmsnorm: when world_size > 1, world_size * T * H * 2 <= 8 MiB (P2P slot);
 //     T <= INT32_MAX / 4, H <= 4096, (H % 64) == 0.

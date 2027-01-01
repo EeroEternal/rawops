@@ -556,6 +556,13 @@ int main() {
         md.shared_partial = p; md.shared_gate = nullptr;
         int32_t rc_moe_sh2 = rawops_moe_w8a8(&md, s0);
 
+        // MoE: small max_aic (2 * 1 * 8 = 16 < worst_slots=32) & negative max_aic must be rejected
+        md.flags = 0; md.shared_partial = nullptr; md.shared_gate = nullptr;
+        md.T = 32; md.top_k = 1; md.E_loc = 64; md.max_aic = 1;
+        int32_t rc_moe_cap1 = rawops_moe_w8a8(&md, s0);
+        md.T = 16; md.top_k = 1; md.E_loc = 64; md.max_aic = -1;
+        int32_t rc_moe_neg = rawops_moe_w8a8(&md, s0);
+
         // P2P: world_size * T * H * 2 > 8 MiB (e.g. 8 * 512 * 2560 * 2 = 20 MiB) must be rejected
         rawops_p2p_ar_hc_rmsnorm_desc_t pd{};
         pd.struct_size = sizeof(pd);
@@ -574,9 +581,12 @@ int main() {
         hd.a = p; hd.b_nz_t = p; hd.low_out = p; hd.M = 16; hd.N = 288; hd.K = 1024; hd.hc_low = 256;
         int32_t rc_hd_flag = rawops_hc_down_act(&hd, s0);
 
-        std::printf("  moe_hits=%d (-1), moe_sh1=%d (-1), moe_sh2=%d (-1), p2p_slot=%d (-1), p2p_t4=%d (-1), hd_flag=%d (-1)\n",
-                    rc_moe_hits, rc_moe_sh1, rc_moe_sh2, rc_p2p_slot, rc_p2p_t4, rc_hd_flag);
+        std::printf("  moe_hits=%d (-1), moe_sh1=%d (-1), moe_sh2=%d (-1), moe_cap1=%d (-1), moe_neg=%d (-1), "
+                    "p2p_slot=%d (-1), p2p_t4=%d (-1), hd_flag=%d (-1)\n",
+                    rc_moe_hits, rc_moe_sh1, rc_moe_sh2, rc_moe_cap1, rc_moe_neg,
+                    rc_p2p_slot, rc_p2p_t4, rc_hd_flag);
         if (rc_moe_hits != -1 || rc_moe_sh1 != -1 || rc_moe_sh2 != -1 ||
+            rc_moe_cap1 != -1 || rc_moe_neg != -1 ||
             rc_p2p_slot != -1 || rc_p2p_t4 != -1 || rc_hd_flag != -1) {
             std::fprintf(stderr, "FAIL: ABI v5 boundary rejection check failed!\n");
             return 1;
