@@ -17,6 +17,7 @@
 #include "aclrtlaunch_raw_910c_q4_local_sample_topk128.h"
 #include "aclrtlaunch_raw_910c_q4_p2p_gather_sample_pack.h"
 #include "aclrtlaunch_raw_910c_q4_gdn_decode_fused.h"
+#include "aclrtlaunch_raw_910c_q4_qsa_prologue_decode_fused.h"
 #include "aclrtlaunch_raw_910c_p2p_ar_push_sync.h"
 
 #include "aclrtlaunch_qwen4_grouped_gemma_rmsnorm.h"
@@ -355,8 +356,23 @@ int32_t rawops_q4_qsa_prologue(const rawops_q4_qsa_prologue_desc_t* d, void* str
     if (!d || d->struct_size < sizeof(*d)) return -1;
     if (d->num_rows <= 0 || d->num_seqs <= 0) return 0;
     auto st = reinterpret_cast<aclrtStream>(stream);
+    if (d->is_decode && d->num_rows == d->num_seqs &&
+        d->n_q >= 1 && d->n_q <= 4 && d->n_kv >= 1 && d->n_kv <= 2 &&
+        d->qkv_idx_dim > 0 && d->qkv_idx_dim <= 3072 && (d->qkv_idx_dim & 15) == 0) {
+        uint32_t bd = q4_clamp_aiv(d->num_rows, d->max_aiv);
+        ACLRT_LAUNCH_KERNEL(raw_910c_q4_qsa_prologue_decode_fused)(
+            bd, st,
+            mut(d->qkv_idx), mut(d->q_norm_w), mut(d->k_norm_w),
+            mut(d->idx_q_norm_w), mut(d->idx_k_norm_w),
+            mut(d->cos_sin_f32), mut(d->positions_i32), mut(d->slot_mapping_i64),
+            mut(d->req_slots_i32),
+            d->q_out, d->gate_out, d->idx_q_out, d->k_cache, d->v_cache,
+            d->idx_k_tails, d->idx_k_comp_cache,
+            d->num_rows, d->n_q, d->n_kv, d->kv_head_stride, d->qkv_idx_dim, d->eps);
+        return 0;
+    }
     int32_t idx_k_col_off = d->n_q * 512 + d->n_kv * 512 + 512;
-    bool use_qsa_pf = (d->num_rows >= 32 && d->n_q >= 1 && d->n_q <= 4 &&
+    bool use_qsa_pf = (!d->is_decode && d->num_rows >= 64 && d->n_q >= 1 && d->n_q <= 4 &&
                        d->n_kv >= 1 && d->n_kv <= 2 &&
                        d->qkv_idx_dim > 0 && d->qkv_idx_dim <= 3072 && (d->qkv_idx_dim % 16) == 0);
     if (use_qsa_pf) {
@@ -402,9 +418,10 @@ int32_t rawops_q4_qsa_paged_gqa(const rawops_q4_qsa_gqa_desc_t* d, void* stream)
     if (d->num_rows <= 0 || d->Hq <= 0) return 0;
     auto st = reinterpret_cast<aclrtStream>(stream);
     if (d->num_splits > 1 && d->part_o_f32 && d->part_m_f32 && d->part_l_f32) {
+        uint32_t bd_sk  = q4_clamp_aiv(static_cast<int64_t>(d->num_rows) * d->num_splits, d->max_aiv);
         uint32_t bd_red = q4_clamp_aiv(static_cast<int64_t>(d->num_rows) * d->Hq, d->max_aiv);
         ACLRT_LAUNCH_KERNEL(qwen4_qsa_paged_gqa_splitk)(
-            static_cast<uint32_t>(d->num_rows * d->num_splits), st,
+            bd_sk, st,
             mut(d->q), mut(d->k_cache), mut(d->v_cache), mut(d->block_table_i32),
             mut(d->positions_i32), mut(d->tok_to_seq_i32), mut(d->sparse_blks_i32),
             d->part_o_f32, d->part_m_f32, d->part_l_f32,

@@ -192,6 +192,8 @@ __aicore__ inline void ProcessQsaKvTile(
     AscendC::Cast(vFp32, vBf16, AscendC::RoundMode::CAST_NONE, n_elems);
     AscendC::PipeBarrier<PIPE_V>();
 
+    // Exact 0-ULP 4x64-elem WholeReduceSum order ((p0+p1)+p2)+p3, combined with
+    // vectorized Adds(-m_new) and stack-buffered unrolled Axpy (zero UB reads in P@V!).
     AscendC::BinaryRepeatParams repRowBcast{1, 1, 1, 32, 32, 0};
     for (int32_t h = 0; h < Hq; ++h) {
         auto qh = qFp32[h * Q4_QSA_D];
@@ -219,50 +221,68 @@ __aicore__ inline void ProcessQsaKvTile(
             float s = partFp32.GetValue(tb + 0) + partFp32.GetValue(tb + 1)
                     + partFp32.GetValue(tb + 2) + partFp32.GetValue(tb + 3);
             scoresFp32.SetValue(s_base + t, s);
-            if (s > tile_max) {
-                tile_max = s;
-            }
+            if (s > tile_max) tile_max = s;
         }
         float m_old = m_acc[h];
         float m_new = (tile_max > m_old) ? tile_max : m_old;
         m_old_arr[h] = m_old;
         m_new_arr[h] = m_new;
-        for (int32_t t = 0; t < n_tok; ++t) {
-            scoresFp32.SetValue(s_base + t, scoresFp32.GetValue(s_base + t) - m_new);
-        }
-        for (int32_t t = n_tok; t < Q4_PAGE_TOK; ++t) {
-            scoresFp32.SetValue(s_base + t, -80.0f);
-        }
         scoresFp32.SetValue(s_base + 16, (m_old > -1.0e29f) ? (m_old - m_new) : -80.0f);
-        for (int32_t t = 17; t < Q4_SCORE_STRIDE; ++t) {
-            scoresFp32.SetValue(s_base + t, -80.0f);
+        if (n_tok < Q4_PAGE_TOK) {
+            for (int32_t t = n_tok; t < Q4_PAGE_TOK; ++t) {
+                scoresFp32.SetValue(s_base + t, -80.0f);
+            }
         }
     }
 
     AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
     AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
 
+    for (int32_t h = 0; h < Hq; ++h) {
+        int32_t s_base = h * Q4_SCORE_STRIDE;
+        AscendC::Adds(scoresFp32[s_base], scoresFp32[s_base], -m_new_arr[h], n_tok);
+    }
+    AscendC::PipeBarrier<PIPE_V>();
     AscendC::Exp(probsFp32, scoresFp32, Hq * Q4_SCORE_STRIDE);
 
     AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
     AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
 
+    float p_mat[Q4_MAX_NQ][Q4_PAGE_TOK];
     for (int32_t h = 0; h < Hq; ++h) {
-        float alpha = (m_old_arr[h] > -1.0e29f) ? probsFp32.GetValue(h * Q4_SCORE_STRIDE + 16) : 0.0f;
+        int32_t s_base = h * Q4_SCORE_STRIDE;
+        float alpha = (m_old_arr[h] > -1.0e29f) ? probsFp32.GetValue(s_base + 16) : 0.0f;
         if (m_old_arr[h] > -1.0e29f && alpha != 1.0f) {
             AscendC::Muls(oFp32[h * Q4_QSA_D], oFp32[h * Q4_QSA_D], alpha, Q4_QSA_D);
         }
-        l_acc[h] = l_acc[h] * alpha;
+        float l_cur = l_acc[h] * alpha;
+        for (int32_t t = 0; t < n_tok; ++t) {
+            float p = probsFp32.GetValue(s_base + t);
+            p_mat[h][t] = p;
+            l_cur += p;
+        }
+        l_acc[h] = l_cur;
         m_acc[h] = m_new_arr[h];
     }
     AscendC::PipeBarrier<PIPE_V>();
 
-    for (int32_t t = 0; t < n_tok; ++t) {
-        auto vt = vFp32[t * Q4_QSA_D];
-        for (int32_t h = 0; h < Hq; ++h) {
-            float p = probsFp32.GetValue(h * Q4_SCORE_STRIDE + t);
-            l_acc[h] += p;
-            AscendC::Axpy(oFp32[h * Q4_QSA_D], vt, p, Q4_QSA_D);
+    // Zero UB scalar reads inside V-pipe Axpy accumulation loop!
+    if (Hq == 3) {
+        auto o0 = oFp32[0];
+        auto o1 = oFp32[Q4_QSA_D];
+        auto o2 = oFp32[2 * Q4_QSA_D];
+        for (int32_t t = 0; t < n_tok; ++t) {
+            auto vt = vFp32[t * Q4_QSA_D];
+            AscendC::Axpy(o0, vt, p_mat[0][t], Q4_QSA_D);
+            AscendC::Axpy(o1, vt, p_mat[1][t], Q4_QSA_D);
+            AscendC::Axpy(o2, vt, p_mat[2][t], Q4_QSA_D);
+        }
+    } else {
+        for (int32_t t = 0; t < n_tok; ++t) {
+            auto vt = vFp32[t * Q4_QSA_D];
+            for (int32_t h = 0; h < Hq; ++h) {
+                AscendC::Axpy(oFp32[h * Q4_QSA_D], vt, p_mat[h][t], Q4_QSA_D);
+            }
         }
     }
     AscendC::PipeBarrier<PIPE_V>();
@@ -8778,7 +8798,7 @@ extern "C" __global__ __aicore__ void qwen4_qsa_paged_gqa_fwd(
     constexpr int32_t BT_CACHE_CAP = 2048;
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
-    pipe.InitBuffer(ub, 144 * 1024);
+    pipe.InitBuffer(ub, 160 * 1024);
     uint32_t off = 0;
     auto qBf16 = Q4UbAlloc<bfloat16_t>(ub, Q4_MAX_NQ * Q4_QSA_D, off);
     auto gBf16 = Q4UbAlloc<bfloat16_t>(ub, Q4_MAX_NQ * Q4_QSA_D, off);
@@ -8786,6 +8806,8 @@ extern "C" __global__ __aicore__ void qwen4_qsa_paged_gqa_fwd(
     auto oFp32 = Q4UbAlloc<float>(ub, Q4_MAX_NQ * Q4_QSA_D, off);
     auto kBf16 = Q4UbAlloc<bfloat16_t>(ub, Q4_PAGE_TOK * Q4_QSA_D, off);
     auto vBf16 = Q4UbAlloc<bfloat16_t>(ub, Q4_PAGE_TOK * Q4_QSA_D, off);
+    auto kBf16_1 = Q4UbAlloc<bfloat16_t>(ub, Q4_PAGE_TOK * Q4_QSA_D, off);
+    auto vBf16_1 = Q4UbAlloc<bfloat16_t>(ub, Q4_PAGE_TOK * Q4_QSA_D, off);
     auto kFp32 = Q4UbAlloc<float>(ub, Q4_PAGE_TOK * Q4_QSA_D, off);
     auto vFp32 = Q4UbAlloc<float>(ub, Q4_PAGE_TOK * Q4_QSA_D, off);
     auto prodFp32 = Q4UbAlloc<float>(ub, Q4_PAGE_TOK * Q4_QSA_D, off);
@@ -8796,6 +8818,9 @@ extern "C" __global__ __aicore__ void qwen4_qsa_paged_gqa_fwd(
     auto i32Buf = Q4UbAlloc<int32_t>(ub, 16, off);
     auto blkBuf = Q4UbAlloc<int32_t>(ub, 16, off);
     auto btCache = Q4UbAlloc<int32_t>(ub, BT_CACHE_CAP, off);
+
+    AscendC::Duplicate(scoresFp32, -80.0f, Q4_MAX_NQ * Q4_SCORE_STRIDE);
+    AscendC::PipeBarrier<PIPE_V>();
 
     AscendC::GlobalTensor<bfloat16_t> qG, gG, kcG, vcG, outG;
     AscendC::GlobalTensor<int32_t> btG, posG, seqG, sbG;
@@ -8857,31 +8882,66 @@ extern "C" __global__ __aicore__ void qwen4_qsa_paged_gqa_fwd(
                 bt_loaded_pages = need_cache;
             }
             if (!is_sparse) {
-                // Dense paged path: 16 tokens = 1 full KV page per contiguous DMA!
+                // Double-buffered dense paged path: overlaps page p+1 HBM load with ProcessQsaKvTile(p)
+                int32_t cur_tok = (vis_len > Q4_PAGE_TOK) ? Q4_PAGE_TOK : vis_len;
+                int32_t phys0 = (0 < bt_loaded_pages) ? btCache.GetValue(0) : 0;
+                int64_t p0_off = static_cast<int64_t>(phys0) * Q4_PAGE_TOK * Q4_QSA_D;
+                AscendC::DataCopy(kBf16, kcG[p0_off], cur_tok * Q4_QSA_D);
+                AscendC::DataCopy(vBf16, vcG[p0_off], cur_tok * Q4_QSA_D);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
+
+                int32_t next_tok = 0;
                 for (int32_t p = 0; p < n_pages; ++p) {
-                    int32_t n_tok = vis_len - p * Q4_PAGE_TOK;
-                    if (n_tok > Q4_PAGE_TOK) n_tok = Q4_PAGE_TOK;
-                    int32_t phys = 0;
-                    if (p < bt_loaded_pages) {
-                        phys = btCache.GetValue(p);
-                    } else {
-                        AscendC::DataCopyPad(i32Buf, btG[bt_row + p], cp1i32, pad32);
-                        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
-                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
-                        phys = i32Buf.GetValue(0);
+                    int32_t slot = p & 1;
+                    int32_t nxt_slot = slot ^ 1;
+                    if (p + 1 < n_pages) {
+                        if (p >= 1) {
+                            if (nxt_slot == 0) AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
+                            else               AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
+                        }
+                        int32_t pn = p + 1;
+                        next_tok = vis_len - pn * Q4_PAGE_TOK;
+                        if (next_tok > Q4_PAGE_TOK) next_tok = Q4_PAGE_TOK;
+                        int32_t physn = 0;
+                        if (pn < bt_loaded_pages) {
+                            physn = btCache.GetValue(pn);
+                        } else {
+                            AscendC::DataCopyPad(i32Buf, btG[bt_row + pn], cp1i32, pad32);
+                            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
+                            physn = i32Buf.GetValue(0);
+                            AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID1);
+                            AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID1);
+                        }
+                        int64_t pn_off = static_cast<int64_t>(physn) * Q4_PAGE_TOK * Q4_QSA_D;
+                        if (nxt_slot == 0) {
+                            AscendC::DataCopy(kBf16, kcG[pn_off], next_tok * Q4_QSA_D);
+                            AscendC::DataCopy(vBf16, vcG[pn_off], next_tok * Q4_QSA_D);
+                            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
+                        } else {
+                            AscendC::DataCopy(kBf16_1, kcG[pn_off], next_tok * Q4_QSA_D);
+                            AscendC::DataCopy(vBf16_1, vcG[pn_off], next_tok * Q4_QSA_D);
+                            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID3);
+                        }
                     }
-                    int64_t p_off = static_cast<int64_t>(phys) * Q4_PAGE_TOK * Q4_QSA_D;
-                    AscendC::DataCopy(kBf16, kcG[p_off], n_tok * Q4_QSA_D);
-                    AscendC::DataCopy(vBf16, vcG[p_off], n_tok * Q4_QSA_D);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
-                    ProcessQsaKvTile(
-                        n_tok, Hq, kBf16, vBf16, kFp32, vFp32, qFp32, oFp32,
-                        prodFp32, partFp32, scoresFp32, probsFp32, m_acc, l_acc);
-                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
-                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
-                    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
-                    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+                    if (slot == 0) {
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
+                        ProcessQsaKvTile(
+                            cur_tok, Hq, kBf16, vBf16, kFp32, vFp32, qFp32, oFp32,
+                            prodFp32, partFp32, scoresFp32, probsFp32, m_acc, l_acc);
+                        if (p + 2 < n_pages) {
+                            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
+                        }
+                    } else {
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID3);
+                        ProcessQsaKvTile(
+                            cur_tok, Hq, kBf16_1, vBf16_1, kFp32, vFp32, qFp32, oFp32,
+                            prodFp32, partFp32, scoresFp32, probsFp32, m_acc, l_acc);
+                        if (p + 2 < n_pages) {
+                            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
+                        }
+                    }
+                    cur_tok = next_tok;
                 }
             } else {
                 // Sparse Block-4 path: process 4 selected blocks (16 tokens) per tile
@@ -9009,9 +9069,9 @@ extern "C" __global__ __aicore__ void qwen4_qsa_paged_gqa_splitk(
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
-    int32_t r = bid / num_splits;
-    int32_t sp = bid % num_splits;
-    if (r >= num_rows) return;
+    int32_t nblocks = AscendC::GetBlockNum();
+    int32_t total_tasks = num_rows * num_splits;
+    if (bid >= total_tasks) return;
     const bool is_sparse = (sparse_blks_gm != nullptr && max_sparse_blks > 0);
 
     constexpr int32_t BT_CACHE_CAP = 2048;
@@ -9037,6 +9097,9 @@ extern "C" __global__ __aicore__ void qwen4_qsa_paged_gqa_splitk(
     auto blkBuf = Q4UbAlloc<int32_t>(ub, 16, off);
     auto btCache = Q4UbAlloc<int32_t>(ub, BT_CACHE_CAP, off);
 
+    AscendC::Duplicate(scoresFp32, -80.0f, Q4_MAX_NQ * Q4_SCORE_STRIDE);
+    AscendC::PipeBarrier<PIPE_V>();
+
     AscendC::GlobalTensor<bfloat16_t> qG, kcG, vcG;
     AscendC::GlobalTensor<int32_t> btG, posG, seqG, sbG;
     AscendC::GlobalTensor<float> poG, pmG, plG;
@@ -9055,61 +9118,82 @@ extern "C" __global__ __aicore__ void qwen4_qsa_paged_gqa_splitk(
 
     AscendC::DataCopyExtParams cp1i32{1, 4u, 0, 0, 0};
     AscendC::DataCopyPadExtParams<int32_t> pad32{false, 0, 0, 0};
-
-    AscendC::DataCopyPad(i32Buf, posG[r], cp1i32, pad32);
-    AscendC::DataCopyPad(i32Buf[8], seqG[r], cp1i32, pad32);
-    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
-    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
-    int32_t pos = i32Buf.GetValue(0);
-    int32_t seq_i = i32Buf.GetValue(8);
-    int32_t vis_len = (pos >= 0) ? (pos + 1) : 0;
-
-    int32_t n_pages = (vis_len + Q4_PAGE_TOK - 1) / Q4_PAGE_TOK;
-    int32_t per_dense = (n_pages + num_splits - 1) / num_splits;
-    int32_t p_beg_dense = sp * per_dense;
-    int32_t p_end_dense = p_beg_dense + per_dense;
-    if (p_end_dense > n_pages) p_end_dense = n_pages;
-
-    int64_t ml_base = (static_cast<int64_t>(r) * num_splits + sp) * Hq;
     AscendC::DataCopyExtParams cpHq{1, static_cast<uint32_t>(Hq * 4), 0, 0, 0};
-    if (vis_len <= 0 || (!is_sparse && p_beg_dense >= p_end_dense)) {
-        for (int32_t h = 0; h < Hq; ++h) mlOut.SetValue(h, -1.0e30f);
-        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
-        AscendC::DataCopyPad(pmG[ml_base], mlOut, cpHq);
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-        for (int32_t h = 0; h < Hq; ++h) mlOut.SetValue(h, 0.0f);
-        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID1);
-        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID1);
-        AscendC::DataCopyPad(plG[ml_base], mlOut, cpHq);
-        return;
-    }
 
-    AscendC::DataCopy(qBf16, qG[static_cast<int64_t>(r) * Hq * Q4_QSA_D], Hq * Q4_QSA_D);
-    int64_t bt_row = static_cast<int64_t>(seq_i) * max_pages;
-    int32_t cap_pages = (max_pages < BT_CACHE_CAP) ? max_pages : BT_CACHE_CAP;
-    int32_t bt_cached = (n_pages < cap_pages) ? n_pages : cap_pages;
-    AscendC::DataCopyExtParams cpBt{1, static_cast<uint32_t>(bt_cached * 4), 0, 0, 0};
-    AscendC::DataCopyPad(btCache, btG[bt_row], cpBt, pad32);
-    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
+    int32_t bt_loaded_seq = -1;
+    int32_t bt_loaded_pages = 0;
 
-    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-    AscendC::Cast(qFp32, qBf16, AscendC::RoundMode::CAST_NONE, Hq * Q4_QSA_D);
-    AscendC::Duplicate(oFp32, 0.0f, Hq * Q4_QSA_D);
-    AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Muls(qFp32, qFp32, sm_scale, Hq * Q4_QSA_D);
-    AscendC::PipeBarrier<PIPE_V>();
+    for (int32_t task = bid; task < total_tasks; task += nblocks) {
+        int32_t r = task / num_splits;
+        int32_t sp = task % num_splits;
 
-    float m_acc[Q4_MAX_NQ];
-    float l_acc[Q4_MAX_NQ];
-    for (int32_t h = 0; h < Hq; ++h) {
-        m_acc[h] = -1.0e30f;
-        l_acc[h] = 0.0f;
-    }
+        AscendC::DataCopyPad(i32Buf, posG[r], cp1i32, pad32);
+        AscendC::DataCopyPad(i32Buf[8], seqG[r], cp1i32, pad32);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+        int32_t pos = i32Buf.GetValue(0);
+        int32_t seq_i = i32Buf.GetValue(8);
+        int32_t vis_len = (pos >= 0) ? (pos + 1) : 0;
 
-    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
+        int32_t n_pages = (vis_len + Q4_PAGE_TOK - 1) / Q4_PAGE_TOK;
+        int32_t per_dense = (n_pages + num_splits - 1) / num_splits;
+        int32_t p_beg_dense = sp * per_dense;
+        int32_t p_end_dense = p_beg_dense + per_dense;
+        if (p_end_dense > n_pages) p_end_dense = n_pages;
+
+        int64_t ml_base = (static_cast<int64_t>(r) * num_splits + sp) * Hq;
+        if (vis_len <= 0 || (!is_sparse && p_beg_dense >= p_end_dense)) {
+            for (int32_t h = 0; h < Hq; ++h) mlOut.SetValue(h, -1.0e30f);
+            AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+            AscendC::DataCopyPad(pmG[ml_base], mlOut, cpHq);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+            for (int32_t h = 0; h < Hq; ++h) mlOut.SetValue(h, 0.0f);
+            AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID1);
+            AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID1);
+            AscendC::DataCopyPad(plG[ml_base], mlOut, cpHq);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID1);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID1);
+            AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+            continue;
+        }
+
+        AscendC::DataCopy(qBf16, qG[static_cast<int64_t>(r) * Hq * Q4_QSA_D], Hq * Q4_QSA_D);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+
+        int64_t bt_row = static_cast<int64_t>(seq_i) * max_pages;
+        int32_t cap_pages = (max_pages < BT_CACHE_CAP) ? max_pages : BT_CACHE_CAP;
+        int32_t bt_cached = (n_pages < cap_pages) ? n_pages : cap_pages;
+        bool loaded_bt = false;
+        if (seq_i != bt_loaded_seq || bt_cached > bt_loaded_pages) {
+            AscendC::DataCopyExtParams cpBt{1, static_cast<uint32_t>(bt_cached * 4), 0, 0, 0};
+            AscendC::DataCopyPad(btCache, btG[bt_row], cpBt, pad32);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
+            loaded_bt = true;
+        }
+
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        AscendC::Cast(qFp32, qBf16, AscendC::RoundMode::CAST_NONE, Hq * Q4_QSA_D);
+        AscendC::Duplicate(oFp32, 0.0f, Hq * Q4_QSA_D);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Muls(qFp32, qFp32, sm_scale, Hq * Q4_QSA_D);
+        AscendC::PipeBarrier<PIPE_V>();
+
+        float m_acc[Q4_MAX_NQ];
+        float l_acc[Q4_MAX_NQ];
+        for (int32_t h = 0; h < Hq; ++h) {
+            m_acc[h] = -1.0e30f;
+            l_acc[h] = 0.0f;
+        }
+
+        if (loaded_bt) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
+            bt_loaded_seq = seq_i;
+            bt_loaded_pages = bt_cached;
+        }
+        bt_cached = bt_loaded_pages;
 
     if (!is_sparse) {
         // Double-buffered dense paged loop: overlaps page p+1 HBM load with ProcessQsaKvTile(p)
@@ -9263,21 +9347,33 @@ extern "C" __global__ __aicore__ void qwen4_qsa_paged_gqa_splitk(
         }
     }
 
-    int64_t po_base = (static_cast<int64_t>(r) * num_splits + sp) * Hq * Q4_QSA_D;
-    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-    AscendC::DataCopy(poG[po_base], oFp32, Hq * Q4_QSA_D);
+        int64_t po_base = (static_cast<int64_t>(r) * num_splits + sp) * Hq * Q4_QSA_D;
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::DataCopy(poG[po_base], oFp32, Hq * Q4_QSA_D);
 
-    for (int32_t h = 0; h < Hq; ++h) mlOut.SetValue(h, m_acc[h]);
-    AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
-    AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
-    AscendC::DataCopyPad(pmG[ml_base], mlOut, cpHq);
-    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-    for (int32_t h = 0; h < Hq; ++h) mlOut.SetValue(h, l_acc[h]);
-    AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID1);
-    AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID1);
-    AscendC::DataCopyPad(plG[ml_base], mlOut, cpHq);
+        for (int32_t h = 0; h < Hq; ++h) mlOut.SetValue(h, m_acc[h]);
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+        AscendC::DataCopyPad(pmG[ml_base], mlOut, cpHq);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+        for (int32_t h = 0; h < Hq; ++h) mlOut.SetValue(h, l_acc[h]);
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID1);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID1);
+        AscendC::DataCopyPad(plG[ml_base], mlOut, cpHq);
+
+        if (task + nblocks < total_tasks) {
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID1);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID1);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+            AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+        }
+    }
 }
 
 // ============================================================================

@@ -1531,9 +1531,15 @@ public:
         return 1;
     }
 
-    int32_t choose_qsa_splits(int32_t rows, bool is_decode, int32_t max_kv_len) const {
-        if (rows <= 0 || rows > 16) return 1;
+    int32_t choose_qsa_splits(int32_t rows, bool is_decode, bool is_longctx, int32_t max_kv_len) const {
+        if (rows <= 0 || rows > 32) return 1;
         if (!is_decode && max_kv_len < 64) return 1;
+        if (rows > 16) {
+            // For B=17..32: short-ctx uses double-buffered fwd (avoids 12x splitk_reduce launches);
+            // long-ctx (sparse 2048 tokens = 128 pages) uses num_splits=3 to saturate all 48 AIVs!
+            if (!is_longctx) return 1;
+            return (rows * 3 <= 256) ? 3 : 1;
+        }
         int32_t s = static_cast<int32_t>(info.aiv_cores) / rows;
         if (s > 16) s = 16;
         if (s < 1) s = 1;
@@ -1552,7 +1558,7 @@ public:
         int32_t hc_h = cfg.hc_hidden();
         const void* qsl_ptr = is_decode ? decode_qsl_npu : qsl_npu;
         const void* tts_ptr = is_decode ? decode_tok_to_seq_npu : tok_to_seq_npu;
-        int32_t qsa_splits = choose_qsa_splits(rows, is_decode, max_kv_len);
+        int32_t qsa_splits = choose_qsa_splits(rows, is_decode, is_longctx, max_kv_len);
 
         // 1. Token embedding + 4-stream broadcast
         {
@@ -1991,7 +1997,7 @@ public:
         }
 
         // Capture long-context Block-4 sparse decode ACLGraphs for tiers > 2051
-        static const int32_t kLcBuckets[] = {1, 4, 8, 16};
+        static const int32_t kLcBuckets[] = {1, 4, 8, 16, 32};
         for (int32_t tier : longctx_tiers) {
             for (int32_t b : kLcBuckets) {
                 if (b > max_seqs) continue;
@@ -2044,7 +2050,7 @@ public:
             if (t >= max_kv_len) { tier = t; break; }
         }
         if (tier == 0) return nullptr;
-        static const int32_t kLcBuckets[] = {1, 4, 8, 16};
+        static const int32_t kLcBuckets[] = {1, 4, 8, 16, 32};
         for (int32_t b : kLcBuckets) {
             if (b >= num_seqs) {
                 uint64_t key = (static_cast<uint64_t>(tier) << 16) | static_cast<uint64_t>(b);
