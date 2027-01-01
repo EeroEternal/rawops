@@ -67,13 +67,22 @@
 
 namespace {
 
+#ifndef RAWOPS_BUILD_AIC_CORES
+#define RAWOPS_BUILD_AIC_CORES 24
+#endif
+#ifndef RAWOPS_BUILD_AIV_CORES
+#define RAWOPS_BUILD_AIV_CORES 48
+#endif
+constexpr int32_t kQ4DefaultAic = RAWOPS_BUILD_AIC_CORES;
+constexpr int32_t kQ4DefaultAiv = RAWOPS_BUILD_AIV_CORES;
+
 #define RAWOPS_Q4_CHECK_LAUNCH(...)                                       \
     do {                                                                  \
         if (static_cast<aclError>(__VA_ARGS__) != ACL_SUCCESS) return -1; \
     } while (0)
 
 inline uint32_t q4_clamp_aiv(int64_t tasks, int32_t max_aiv) {
-    int32_t cap = (max_aiv > 0) ? max_aiv : 48;
+    int32_t cap = (max_aiv > 0) ? max_aiv : kQ4DefaultAiv;
     if (tasks <= 0) return 1u;
     return static_cast<uint32_t>(tasks < cap ? tasks : cap);
 }
@@ -508,7 +517,7 @@ int32_t rawops_q4_gdn_prefill_cube(const rawops_q4_gdn_prefill_cube_desc_t* d, v
 
     const int64_t total_tasks = static_cast<int64_t>(d->num_seqs) * static_cast<int64_t>(d->n_v);
     if (total_tasks > INT32_MAX) return -1;
-    const int32_t cap = (d->max_aic > 0 && d->max_aic <= 24) ? d->max_aic : 24;
+    const int32_t cap = (d->max_aic > 0 && d->max_aic <= kQ4DefaultAic) ? d->max_aic : kQ4DefaultAic;
     const uint32_t grid = static_cast<uint32_t>(total_tasks < cap ? total_tasks : cap);
     const uint64_t needed_ws = static_cast<uint64_t>(grid) * 384ull * 1024ull;
     if (d->ws_bytes < needed_ws) return -2;
@@ -653,7 +662,7 @@ int32_t rawops_q4_qsa_paged_gqa_cube(const rawops_q4_qsa_gqa_cube_desc_t* d, voi
     const int64_t n_chunks = (static_cast<int64_t>(d->num_rows) + q_group - 1) / q_group;
     const int64_t total_tasks = n_chunks * static_cast<int64_t>(d->num_splits);
     if (total_tasks > INT32_MAX) return -1;
-    const int32_t cap = (d->max_aic > 0 && d->max_aic <= 24) ? d->max_aic : 24;
+    const int32_t cap = (d->max_aic > 0 && d->max_aic <= kQ4DefaultAic) ? d->max_aic : kQ4DefaultAic;
     const uint32_t grid = static_cast<uint32_t>(total_tasks < cap ? total_tasks : cap);
     const uint64_t needed_ws = static_cast<uint64_t>(grid) * 192ull * 1024ull;
     if (d->ws_bytes < needed_ws) return -2;
@@ -769,7 +778,7 @@ int32_t rawops_q4_qsa_sparse_idx_cube(const rawops_q4_qsa_sparse_idx_cube_desc_t
     const int32_t q_group = ((d->flags & RAWOPS_Q4_IDX_CUBE_GROUP_Q) != 0u) ? 16 : 1;
     const int64_t n_chunks = (static_cast<int64_t>(d->num_rows) + q_group - 1) / q_group;
     const int32_t n_tiles = (d->max_blks + 127) / 128;
-    const int32_t cap = (d->max_aic > 0 && d->max_aic <= 24) ? d->max_aic : 24;
+    const int32_t cap = (d->max_aic > 0 && d->max_aic <= kQ4DefaultAic) ? d->max_aic : kQ4DefaultAic;
     int32_t tile_splits = 1;
     if (n_chunks < cap) {
         tile_splits = static_cast<int32_t>((cap + n_chunks - 1) / n_chunks);
