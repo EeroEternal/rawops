@@ -487,6 +487,38 @@ typedef struct rawops_q4_qsa_sparse_idx_desc_t {
     int32_t     reserved;
 } rawops_q4_qsa_sparse_idx_desc_t;
 
+// 20b. Cube-Accelerated MIX_AIC_1_2 QSA Long-Context Block-4 Sparse Indexer
+//      Contract:
+//        - 0 <= num_rows <= INT32_MAX - 48 (0 is a no-op after validation),
+//          1 <= max_pages <= INT32_MAX / 4, 1 <= max_blks <= INT32_MAX - 511,
+//          1 <= topk_blks <= 512, topk_blks <= max_blks,
+//          max_aic >= 0 (0 defaults to 24; > 24 clamps to 24), max_aiv >= 0.
+//        - flags in {0, RAWOPS_Q4_IDX_CUBE_GROUP_Q}. RAWOPS_Q4_IDX_CUBE_GROUP_Q packs up to 16
+//          consecutive same-sequence rows per Mmad(64, 128, 128) tile (ideal for prefill).
+//        - ws must be 64-byte aligned with ws_bytes >= grid * 128 KiB (returns -2 if too small).
+//        - Visible blocks ((positions_i32[r] + 1) >> 2) are safely clamped to [0, min(max_pages * 4, max_blks)].
+#define RAWOPS_Q4_IDX_CUBE_GROUP_Q  (1u << 0)
+
+typedef struct rawops_q4_qsa_sparse_idx_cube_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;
+    const void* idx_q;           // [num_rows, 4, 128] BF16
+    const void* idx_k_comp;      // [num_pages, 4, 128] BF16
+    const void* block_table_i32; // [num_seqs, max_pages] I32
+    const void* positions_i32;   // [num_rows] I32
+    const void* tok_to_seq_i32;  // [num_rows] I32
+    void*       scores_f32;      // [num_rows, max_blks] FP32 scratch
+    void*       sparse_blks_i32; // [num_rows, topk_blks] I32 output
+    void*       ws;              // L2-resident scratch (64B aligned, >= grid * 128 KiB)
+    uint64_t    ws_bytes;
+    int32_t     num_rows;
+    int32_t     max_pages;
+    int32_t     max_blks;        // >= topk_blks (e.g. 1024..8192)
+    int32_t     topk_blks;       // 1..512
+    int32_t     max_aic;
+    int32_t     max_aiv;
+} rawops_q4_qsa_sparse_idx_cube_desc_t;
+
 // 21. Distributed TP Top-128 Candidate + Full-Vocab Partition Prep (for exact stochastic/penalty/mask sampling)
 //     Each row packs 264 int32s (1056 bytes, 32B aligned = 528 BF16 elems for P2P push):
 //       [0..127] = top-128 logits (f32 bits), [128..255] = global token IDs,
@@ -542,6 +574,7 @@ int32_t rawops_q4_qsa_paged_gqa_cube(const rawops_q4_qsa_gqa_cube_desc_t* desc, 
 int32_t rawops_q4_router_topk_shared(const rawops_q4_router_desc_t* desc, void* stream);
 int32_t rawops_q4_tp_top2_argmax(const rawops_q4_tp_top2_desc_t* desc, void* stream);
 int32_t rawops_q4_qsa_sparse_idx(const rawops_q4_qsa_sparse_idx_desc_t* desc, void* stream);
+int32_t rawops_q4_qsa_sparse_idx_cube(const rawops_q4_qsa_sparse_idx_cube_desc_t* desc, void* stream);
 int32_t rawops_q4_tp_sample_prep(const rawops_q4_tp_sample_prep_desc_t* desc, void* stream);
 
 #ifdef __cplusplus

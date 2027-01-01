@@ -186,6 +186,7 @@ struct RawOpsLib {
     int32_t (*q4_router_topk_shared)(const rawops_q4_router_desc_t*, void*) = nullptr;
     int32_t (*q4_tp_top2_argmax)(const rawops_q4_tp_top2_desc_t*, void*) = nullptr;
     int32_t (*q4_qsa_sparse_idx)(const rawops_q4_qsa_sparse_idx_desc_t*, void*) = nullptr;
+    int32_t (*q4_qsa_sparse_idx_cube)(const rawops_q4_qsa_sparse_idx_cube_desc_t*, void*) = nullptr;
     int32_t (*q4_tp_sample_prep)(const rawops_q4_tp_sample_prep_desc_t*, void*) = nullptr;
 
     bool has_qwen4() const {
@@ -236,6 +237,7 @@ struct RawOpsLib {
         AscendRT::load_sym(handle, "rawops_q4_router_topk_shared", q4_router_topk_shared, false);
         AscendRT::load_sym(handle, "rawops_q4_tp_top2_argmax", q4_tp_top2_argmax, false);
         AscendRT::load_sym(handle, "rawops_q4_qsa_sparse_idx", q4_qsa_sparse_idx, false);
+        AscendRT::load_sym(handle, "rawops_q4_qsa_sparse_idx_cube", q4_qsa_sparse_idx_cube, false);
         AscendRT::load_sym(handle, "rawops_q4_tp_sample_prep", q4_tp_sample_prep, false);
         return ok;
     }
