@@ -152,4 +152,23 @@ if(RAWOPS_BUILD_BENCH)
         ${CMAKE_DL_LIBS}
     )
     target_compile_options(rawops_910c_bench PRIVATE -O3 -fPIC)
+
+    add_executable(rawops_910c_test_hc_down src/test_hc_down_splitk_910c.cpp)
+    target_include_directories(rawops_910c_test_hc_down PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        ${ASCEND_CANN_PACKAGE_PATH}/include
+        ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/include
+    )
+    target_link_directories(rawops_910c_test_hc_down PRIVATE
+        ${ASCEND_CANN_PACKAGE_PATH}/lib64
+        ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/lib64
+    )
+    target_link_libraries(rawops_910c_test_hc_down PRIVATE
+        rawops_910c
+        ascendcl
+        runtime
+        pthread
+        ${CMAKE_DL_LIBS}
+    )
+    target_compile_options(rawops_910c_test_hc_down PRIVATE -O3)
 endif()

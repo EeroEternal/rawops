@@ -723,6 +723,7 @@ __aicore__ inline void run_raw_cube_splitk2_nz_t(
             mp.cmatrixInitVal = first_k;
             mp.cmatrixSource = false;
             AscendC::Mmad(l0c, l0aC, l0bC, mp);
+            AscendC::PipeBarrier<PIPE_M>();
 
             inQA2.FreeTensor(l0aC);
             inQB2.FreeTensor(l0bC);
@@ -749,33 +750,40 @@ __aicore__ inline void run_raw_cube_splitk2_nz_t(
     outQCO1.FreeTensor(l0cOut);
 }
 
-// Pure AIC_ONLY 2-way Split-K FRACTAL_NZ (trans_b=0, physical [N/16, K/16, 16, 16]) Cube GEMM:
-// Replaces 320x 1KB strided fragments with 2x 40KB contiguous HBM bursts per K-tile (~2.4x higher BW)!
-template <int32_t BM, int32_t BN, int32_t BK_L1, int32_t BK_L0>
-__aicore__ inline void run_raw_cube_splitk2_nz_nt(
+// Pure AIC_ONLY General S-way Split-K FRACTAL_NZ Cube GEMM -> FP32 partials [S, M, N]
+// Supports BOTH TRANS_B=true ([K/16, N/16, 16, 16]) and TRANS_B=false ([N/16, K/16, 16, 16]),
+// BN=32 or BN=48, and dynamic S >= 2 splits (16-aligned K partitioning).
+template <int32_t BM, int32_t BN, int32_t BK_L1, int32_t BK_L0, bool TRANS_B>
+__aicore__ inline void run_raw_cube_splitk_nz(
     GM_ADDR a_gm,
     GM_ADDR b_gm,
     GM_ADDR ws_fp32_gm,
     int32_t M,
     int32_t N,
-    int32_t K)
+    int32_t K,
+    int32_t n_splits)
 {
-    static_assert(BM % 16 == 0 && BN == 32);
+    static_assert(BM % 16 == 0 && (BN == 32 || BN == 48));
     static_assert(BK_L1 % BK_L0 == 0 && BK_L0 % 16 == 0);
     constexpr int32_t BM_BLKS = BM / 16;
     constexpr int32_t BN_BLKS = BN / 16;
     constexpr int32_t KL0_BLKS = BK_L0 / 16;
 
+    if (n_splits <= 0) return;
     int32_t bid = static_cast<int32_t>(AscendC::GetBlockIdx());
-    int32_t nt = bid >> 1;
-    int32_t ksplit = bid & 1;
+    int32_t nt = bid / n_splits;
+    int32_t ksplit = bid % n_splits;
     int32_t n0 = nt * BN;
     if (n0 >= N) return;
     int32_t cur_n = (N - n0 > BN) ? BN : (N - n0);
 
-    int32_t k_half = ((K / 2) + 15) & ~15;
-    int32_t k_beg = (ksplit == 0) ? 0 : k_half;
-    int32_t k_end = (ksplit == 0) ? k_half : K;
+    int32_t k_blks = K >> 4;
+    int32_t base_kb = k_blks / n_splits;
+    int32_t rem_kb = k_blks % n_splits;
+    int32_t kb_beg = ksplit * base_kb + (ksplit < rem_kb ? ksplit : rem_kb);
+    int32_t kb_end = kb_beg + base_kb + (ksplit < rem_kb ? 1 : 0);
+    int32_t k_beg = kb_beg << 4;
+    int32_t k_end = kb_end << 4;
     int32_t k_len = k_end - k_beg;
     if (k_len <= 0) return;
 
@@ -804,7 +812,13 @@ __aicore__ inline void run_raw_cube_splitk2_nz_nt(
     ldpA.dstGap = 0;
     ldpA.ifTranspose = false;
 
-    int32_t k_blks = K >> 4;
+    AscendC::LoadData2DParams ldpB_t;
+    ldpB_t.repeatTimes = static_cast<uint8_t>(BN_BLKS);
+    ldpB_t.srcStride = 1;
+    ldpB_t.dstGap = 0;
+    ldpB_t.ifTranspose = false;
+
+    int32_t n_blks = N >> 4;
     int32_t n0_blk = n0 >> 4;
     int32_t cur_n_blks = cur_n >> 4;
     int32_t k_tiles = (k_len + BK_L1 - 1) / BK_L1;
@@ -830,12 +844,21 @@ __aicore__ inline void run_raw_cube_splitk2_nz_nt(
         int32_t k0_blk = k0 >> 4;
         int32_t cur_k_blks = cur_k >> 4;
         AscendC::DataCopyParams cp;
-        cp.blockCount = static_cast<uint16_t>(cur_n_blks);
-        cp.blockLen = static_cast<uint16_t>(cur_k_blks * 16);
-        cp.srcStride = static_cast<uint16_t>((k_blks - cur_k_blks) * 16);
-        cp.dstStride = 0;
-        int64_t gm_off = (static_cast<int64_t>(n0_blk) * k_blks + k0_blk) * 256;
-        AscendC::DataCopy(bL1, bG[gm_off], cp);
+        if constexpr (TRANS_B) {
+            cp.blockCount = static_cast<uint16_t>(cur_k_blks);
+            cp.blockLen = static_cast<uint16_t>(cur_n_blks * 16);
+            cp.srcStride = static_cast<uint16_t>((n_blks - cur_n_blks) * 16);
+            cp.dstStride = static_cast<uint16_t>((BN_BLKS - cur_n_blks) * 16);
+            int64_t gm_off = (static_cast<int64_t>(k0_blk) * n_blks + n0_blk) * 256;
+            AscendC::DataCopy(bL1, bG[gm_off], cp);
+        } else {
+            cp.blockCount = static_cast<uint16_t>(cur_n_blks);
+            cp.blockLen = static_cast<uint16_t>(cur_k_blks * 16);
+            cp.srcStride = static_cast<uint16_t>((k_blks - cur_k_blks) * 16);
+            cp.dstStride = 0;
+            int64_t gm_off = (static_cast<int64_t>(n0_blk) * k_blks + k0_blk) * 256;
+            AscendC::DataCopy(bL1, bG[gm_off], cp);
+        }
         inQB1.EnQue(bL1);
     }
 
@@ -863,12 +886,21 @@ __aicore__ inline void run_raw_cube_splitk2_nz_nt(
             int32_t k0_blk = k0 >> 4;
             int32_t cur_k_blks = cur_k >> 4;
             AscendC::DataCopyParams cp;
-            cp.blockCount = static_cast<uint16_t>(cur_n_blks);
-            cp.blockLen = static_cast<uint16_t>(cur_k_blks * 16);
-            cp.srcStride = static_cast<uint16_t>((k_blks - cur_k_blks) * 16);
-            cp.dstStride = 0;
-            int64_t gm_off = (static_cast<int64_t>(n0_blk) * k_blks + k0_blk) * 256;
-            AscendC::DataCopy(bL1, bG[gm_off], cp);
+            if constexpr (TRANS_B) {
+                cp.blockCount = static_cast<uint16_t>(cur_k_blks);
+                cp.blockLen = static_cast<uint16_t>(cur_n_blks * 16);
+                cp.srcStride = static_cast<uint16_t>((n_blks - cur_n_blks) * 16);
+                cp.dstStride = static_cast<uint16_t>((BN_BLKS - cur_n_blks) * 16);
+                int64_t gm_off = (static_cast<int64_t>(k0_blk) * n_blks + n0_blk) * 256;
+                AscendC::DataCopy(bL1, bG[gm_off], cp);
+            } else {
+                cp.blockCount = static_cast<uint16_t>(cur_n_blks);
+                cp.blockLen = static_cast<uint16_t>(cur_k_blks * 16);
+                cp.srcStride = static_cast<uint16_t>((k_blks - cur_k_blks) * 16);
+                cp.dstStride = 0;
+                int64_t gm_off = (static_cast<int64_t>(n0_blk) * k_blks + k0_blk) * 256;
+                AscendC::DataCopy(bL1, bG[gm_off], cp);
+            }
             inQB1.EnQue(bL1);
         }
 
@@ -879,12 +911,12 @@ __aicore__ inline void run_raw_cube_splitk2_nz_nt(
         int32_t cur_k_blks = cur_k >> 4;
         int32_t n_subs = (cur_k + BK_L0 - 1) / BK_L0;
 
-        AscendC::LoadData2DParams curLdpB;
-        curLdpB.startIndex = 0;
-        curLdpB.repeatTimes = static_cast<uint8_t>(cur_n_blks);
-        curLdpB.srcStride = static_cast<uint16_t>(cur_k_blks);
-        curLdpB.dstGap = 0;
-        curLdpB.ifTranspose = true;
+        AscendC::LoadData2DParams curLdpB_nt;
+        curLdpB_nt.startIndex = 0;
+        curLdpB_nt.repeatTimes = static_cast<uint8_t>(cur_n_blks);
+        curLdpB_nt.srcStride = static_cast<uint16_t>(cur_k_blks);
+        curLdpB_nt.dstGap = 0;
+        curLdpB_nt.ifTranspose = true;
 
         for (int32_t ks = 0; ks < n_subs; ++ks) {
             int32_t sub_k = cur_k - ks * BK_L0;
@@ -906,10 +938,17 @@ __aicore__ inline void run_raw_cube_splitk2_nz_nt(
 
             auto l0b = inQB2.AllocTensor<bfloat16_t>();
             for (int32_t rk = 0; rk < sub_k_blks; ++rk) {
-                AscendC::LoadData(
-                    l0b[rk * BN_BLKS * 256],
-                    bL1[(c0_blk + rk) * 256],
-                    curLdpB);
+                if constexpr (TRANS_B) {
+                    AscendC::LoadData(
+                        l0b[rk * BN_BLKS * 256],
+                        bL1[(c0_blk + rk) * BN_BLKS * 256],
+                        ldpB_t);
+                } else {
+                    AscendC::LoadData(
+                        l0b[rk * BN_BLKS * 256],
+                        bL1[(c0_blk + rk) * 256],
+                        curLdpB_nt);
+                }
             }
             inQB2.EnQue(l0b);
 
@@ -923,6 +962,7 @@ __aicore__ inline void run_raw_cube_splitk2_nz_nt(
             mp.cmatrixInitVal = first_k;
             mp.cmatrixSource = false;
             AscendC::Mmad(l0c, l0aC, l0bC, mp);
+            AscendC::PipeBarrier<PIPE_M>();
 
             inQA2.FreeTensor(l0aC);
             inQB2.FreeTensor(l0bC);
@@ -1424,27 +1464,99 @@ extern "C" __global__ __aicore__ void raw_910c_cube_splitk2_48x32_k1280_nz_t(
     run_raw_cube_splitk2_nz_t<48, 32, 1280, 256>(a_gm, b_gm, ws_fp32_gm, M, N, K);
 }
 
-// --- Pure AIC_ONLY 2-Way Split-K FRACTAL_NZ (trans_b=0, 40KB bursts) -> FP32 partials [2, M, N] ---
-extern "C" __global__ __aicore__ void raw_910c_cube_splitk2_16x32_k1280_nz_nt(
-    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR ws_fp32_gm, int32_t M, int32_t N, int32_t K)
+// --- Pure AIC_ONLY Dynamic S-way Split-K FRACTAL_NZ (trans_b=1 & trans_b=0, BN=32 & BN=48) ---
+extern "C" __global__ __aicore__ void raw_910c_cube_splitk_16x32_k1280_nz_t(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR ws_fp32_gm, int32_t M, int32_t N, int32_t K, int32_t n_splits)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
     if (M <= 0 || N <= 0 || K <= 0) return;
-    run_raw_cube_splitk2_nz_nt<16, 32, 1280, 256>(a_gm, b_gm, ws_fp32_gm, M, N, K);
+    run_raw_cube_splitk_nz<16, 32, 1280, 256, true>(a_gm, b_gm, ws_fp32_gm, M, N, K, n_splits);
 }
 
-extern "C" __global__ __aicore__ void raw_910c_cube_splitk2_32x32_k1280_nz_nt(
-    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR ws_fp32_gm, int32_t M, int32_t N, int32_t K)
+extern "C" __global__ __aicore__ void raw_910c_cube_splitk_32x32_k1280_nz_t(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR ws_fp32_gm, int32_t M, int32_t N, int32_t K, int32_t n_splits)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
     if (M <= 0 || N <= 0 || K <= 0) return;
-    run_raw_cube_splitk2_nz_nt<32, 32, 1280, 256>(a_gm, b_gm, ws_fp32_gm, M, N, K);
+    run_raw_cube_splitk_nz<32, 32, 1280, 256, true>(a_gm, b_gm, ws_fp32_gm, M, N, K, n_splits);
 }
 
-extern "C" __global__ __aicore__ void raw_910c_cube_splitk2_48x32_k1280_nz_nt(
-    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR ws_fp32_gm, int32_t M, int32_t N, int32_t K)
+extern "C" __global__ __aicore__ void raw_910c_cube_splitk_48x32_k1280_nz_t(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR ws_fp32_gm, int32_t M, int32_t N, int32_t K, int32_t n_splits)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
     if (M <= 0 || N <= 0 || K <= 0) return;
-    run_raw_cube_splitk2_nz_nt<48, 32, 1280, 256>(a_gm, b_gm, ws_fp32_gm, M, N, K);
+    run_raw_cube_splitk_nz<48, 32, 1280, 256, true>(a_gm, b_gm, ws_fp32_gm, M, N, K, n_splits);
+}
+
+extern "C" __global__ __aicore__ void raw_910c_cube_splitk_16x48_k1280_nz_t(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR ws_fp32_gm, int32_t M, int32_t N, int32_t K, int32_t n_splits)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_splitk_nz<16, 48, 1280, 256, true>(a_gm, b_gm, ws_fp32_gm, M, N, K, n_splits);
+}
+
+extern "C" __global__ __aicore__ void raw_910c_cube_splitk_32x48_k1280_nz_t(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR ws_fp32_gm, int32_t M, int32_t N, int32_t K, int32_t n_splits)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_splitk_nz<32, 48, 1280, 256, true>(a_gm, b_gm, ws_fp32_gm, M, N, K, n_splits);
+}
+
+extern "C" __global__ __aicore__ void raw_910c_cube_splitk_48x48_k1024_nz_t(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR ws_fp32_gm, int32_t M, int32_t N, int32_t K, int32_t n_splits)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_splitk_nz<48, 48, 1024, 256, true>(a_gm, b_gm, ws_fp32_gm, M, N, K, n_splits);
+}
+
+extern "C" __global__ __aicore__ void raw_910c_cube_splitk_16x32_k1280_nz_nt(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR ws_fp32_gm, int32_t M, int32_t N, int32_t K, int32_t n_splits)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_splitk_nz<16, 32, 1280, 256, false>(a_gm, b_gm, ws_fp32_gm, M, N, K, n_splits);
+}
+
+extern "C" __global__ __aicore__ void raw_910c_cube_splitk_32x32_k1280_nz_nt(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR ws_fp32_gm, int32_t M, int32_t N, int32_t K, int32_t n_splits)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_splitk_nz<32, 32, 1280, 256, false>(a_gm, b_gm, ws_fp32_gm, M, N, K, n_splits);
+}
+
+extern "C" __global__ __aicore__ void raw_910c_cube_splitk_48x32_k1280_nz_nt(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR ws_fp32_gm, int32_t M, int32_t N, int32_t K, int32_t n_splits)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_splitk_nz<48, 32, 1280, 256, false>(a_gm, b_gm, ws_fp32_gm, M, N, K, n_splits);
+}
+
+extern "C" __global__ __aicore__ void raw_910c_cube_splitk_16x48_k1280_nz_nt(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR ws_fp32_gm, int32_t M, int32_t N, int32_t K, int32_t n_splits)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_splitk_nz<16, 48, 1280, 256, false>(a_gm, b_gm, ws_fp32_gm, M, N, K, n_splits);
+}
+
+extern "C" __global__ __aicore__ void raw_910c_cube_splitk_32x48_k1280_nz_nt(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR ws_fp32_gm, int32_t M, int32_t N, int32_t K, int32_t n_splits)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_splitk_nz<32, 48, 1280, 256, false>(a_gm, b_gm, ws_fp32_gm, M, N, K, n_splits);
+}
+
+extern "C" __global__ __aicore__ void raw_910c_cube_splitk_48x48_k1024_nz_nt(
+    GM_ADDR a_gm, GM_ADDR b_gm, GM_ADDR ws_fp32_gm, int32_t M, int32_t N, int32_t K, int32_t n_splits)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    run_raw_cube_splitk_nz<48, 48, 1024, 256, false>(a_gm, b_gm, ws_fp32_gm, M, N, K, n_splits);
 }
