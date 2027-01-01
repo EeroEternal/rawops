@@ -163,6 +163,7 @@ struct RawOpsLib {
     int32_t (*p2p_ar_hc_rmsnorm)(const rawops_p2p_ar_hc_rmsnorm_desc_t*, void*) = nullptr;
 
     // Optional Qwen4 full-model C-ABI v6 entry points
+    uint64_t (*q4_capabilities)(void) = nullptr;
     int32_t (*q4_bf16_nd_to_nz)(const rawops_q4_nd_to_nz_desc_t*, void*) = nullptr;
     int32_t (*q4_quant_pack_w8a8_nz)(const rawops_q4_quant_pack_w8a8_desc_t*, void*) = nullptr;
     int32_t (*q4_embed_hc_expand)(const rawops_q4_embed_desc_t*, void*) = nullptr;
@@ -196,6 +197,10 @@ struct RawOpsLib {
     int32_t (*q4_batch_rollback_states)(const rawops_q4_batch_rollback_desc_t*, void*) = nullptr;
     int32_t (*q4_stage_verify_rollback_mtp)(const rawops_q4_stage_verify_mtp_desc_t*, void*) = nullptr;
 
+    bool has_q4_gdn_apc_save() const {
+        return q4_capabilities && ((q4_capabilities() & RAWOPS_Q4_CAP_GDN_APC_SAVE) != 0ull);
+    }
+
     bool has_qwen4_mtp() const {
         return q4_gather_rows_i32 && q4_extract_top1_i32_i64 && q4_ungrouped_rmsnorm &&
                q4_mtp_fuse_streams && q4_mtp_idx_k_tail_copy &&
@@ -227,6 +232,7 @@ struct RawOpsLib {
         AscendRT::load_sym(handle, "rawops_moe_w8a8", moe_w8a8, false);
         AscendRT::load_sym(handle, "rawops_p2p_ar_hc_rmsnorm", p2p_ar_hc_rmsnorm, false);
 
+        AscendRT::load_sym(handle, "rawops_q4_capabilities", q4_capabilities, false);
         AscendRT::load_sym(handle, "rawops_q4_bf16_nd_to_nz", q4_bf16_nd_to_nz, false);
         AscendRT::load_sym(handle, "rawops_q4_quant_pack_w8a8_nz", q4_quant_pack_w8a8_nz, false);
         AscendRT::load_sym(handle, "rawops_q4_embed_hc_expand", q4_embed_hc_expand, false);

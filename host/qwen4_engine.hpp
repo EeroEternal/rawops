@@ -336,6 +336,73 @@ struct MtpState {
     std::unordered_map<uint64_t, aclmdlRI> full_graphs;
 };
 
+struct ApcCheckpointEntry {
+    int32_t seq_idx = 0;
+    int32_t slot = 0;
+    int32_t beg = 0;
+    int32_t end = 0;
+    int32_t start_pos = 0;
+    int32_t rel = 0;
+    int32_t abs_row = 0;
+    int32_t abs_pos = 0;
+    int32_t cid = -1;
+};
+
+struct ApcGdnSegment {
+    int32_t seq_idx = 0;
+    int32_t slot = 0;
+    int32_t beg = 0;
+    int32_t end = 0;
+    int32_t cid = -1;
+    int32_t seg_idx = 0;
+    bool    is_verify = false;
+};
+
+struct ApcSavePlan {
+    bool has_saves = false;
+    bool all_gdn_conv_fast = true;
+    std::vector<ApcCheckpointEntry> ckpts;
+    std::vector<ApcGdnSegment> segs;
+};
+
+struct ApcState {
+    // 5-state recurrent checkpoint pools
+    void* gdn_ssm_slab = nullptr;      // [num_gdn_layers, n_ckpt, n_v_local, 128, 128] FP32
+    std::vector<void*> gdn_ssm_states;
+    void* gdn_conv_slab = nullptr;     // [num_gdn_layers, n_ckpt, 3, gdn_conv_dim] BF16
+    std::vector<void*> gdn_conv_states;
+    void* idx_k_tails_slab = nullptr;  // [num_qsa_layers, n_ckpt, 3, 128] BF16
+    std::vector<void*> idx_k_tails;
+    void* ple_conv_state = nullptr;    // [n_ckpt, 9, hc_hidden] BF16
+    void* ple_tok_hist = nullptr;      // [n_ckpt, 2] I64
+
+    // Constant zero/EOS device helpers for short-segment edge cases (rel < 8 / rel < 2 / rel == 0)
+    void* zero_ple_row = nullptr;      // [9, hc_hidden] BF16
+    void* zero_gdn_conv = nullptr;     // [3, gdn_conv_dim] BF16
+    void* eos_i64_dev = nullptr;       // [2] I64
+
+    // Restore staging buffers ([max_seqs])
+    void*    restore_dst_npu = nullptr;
+    void*    restore_src_npu = nullptr;
+    int32_t* h_restore_dst = nullptr;
+    int32_t* h_restore_src = nullptr;
+
+    // Fused GDN conv APC save staging ([max_ckpts])
+    static constexpr int32_t MAX_CKPTS = 1024;
+    void*    conv_src_rows_npu = nullptr;
+    void*    conv_dst_ids_npu = nullptr;
+    int32_t* h_conv_src_rows = nullptr;
+    int32_t* h_conv_dst_ids = nullptr;
+
+    // Segmented GDN SSM staging ([max_segs])
+    int32_t  max_segs = 0;
+    void*    seg_qsl_npu = nullptr;    // [max_segs * 2] I32
+    void*    seg_rslots_npu = nullptr; // [max_segs] I32
+    int32_t* h_seg_qsl = nullptr;
+    int32_t* h_seg_rslots = nullptr;
+    std::vector<uint8_t> idx_k_tail_dirty;
+};
+
 // ============================================================================
 // Native Qwen3.8-Flash-Next Engine
 // ============================================================================
@@ -367,6 +434,10 @@ public:
     int32_t save_max_slots = 0;           // max_seqs * 4 (conv/tails/ple)
     int32_t save_max_slots_ssm = 0;       // max_seqs (compact GDN delta rollback)
     MtpState mtp;
+
+    // Hybrid APC (5-state recurrent prefix caching) configuration
+    int32_t num_recurrent_checkpoints = 0; // 0 = disabled, 1..255 = Hybrid APC enabled
+    ApcState apc;
 
     // TP / EP derived geometry
     int32_t n_q_local = 0;
@@ -1110,6 +1181,18 @@ public:
             save_max_slots = max_seqs * 4;
             save_max_slots_ssm = max_seqs;
         }
+        if (const char* nrc = std::getenv("XENGINE_NUM_RECURRENT_CHECKPOINTS"); nrc && nrc[0]) {
+            num_recurrent_checkpoints = std::atoi(nrc);
+            if (num_recurrent_checkpoints < 0 || num_recurrent_checkpoints > 255) {
+                std::fprintf(stderr, "[qwen4_engine][rank=%d] FATAL unsupported XENGINE_NUM_RECURRENT_CHECKPOINTS=%d (supported 0..255)\n",
+                             rank, num_recurrent_checkpoints);
+                return false;
+            }
+        }
+        if (num_recurrent_checkpoints > 0) {
+            // Hybrid APC direct-copy restore uses 3-slot linear gdn_conv_states (ring4 = 0).
+            enable_gdn_fused = false;
+        }
         max_sample_rows = std::max(max_seqs,
                                    std::min(max_step_tokens, static_cast<int32_t>(sb.max_decoder_rows)));
         if (num_spec_tokens > 0) {
@@ -1227,6 +1310,11 @@ public:
         if (num_spec_tokens > 0 && !ops.has_qwen4_mtp()) {
             std::fprintf(stderr, "[qwen4_engine][rank=%d] FATAL MTP-%d requested but %s missing MTP/rollback symbols!\n",
                          rank, num_spec_tokens, lib_path);
+            return false;
+        }
+        if (num_recurrent_checkpoints > 0 && !ops.q4_batch_rollback_states) {
+            std::fprintf(stderr, "[qwen4_engine][rank=%d] FATAL Hybrid APC (%d checkpoints) requested but %s missing rawops_q4_batch_rollback_states!\n",
+                         rank, num_recurrent_checkpoints, lib_path);
             return false;
         }
         if (!ops.q4_gdn_decode_fused) enable_gdn_fused = false;
@@ -1435,6 +1523,14 @@ public:
                                         static_cast<size_t>(save_max_slots) * (num_gdn_layers * 3 * gdn_conv_dim + 9 * cfg.hc_hidden()) * 2 +
                                         (1ull * 1024ull * 1024ull * 1024ull);
                 }
+                if (num_recurrent_checkpoints > 0) {
+                    size_t n_ckpt = static_cast<size_t>(num_recurrent_checkpoints);
+                    state_ws_reserve += n_ckpt * (
+                        static_cast<size_t>(num_gdn_layers) * (static_cast<size_t>(n_v_local) * 128 * 128 * 4 +
+                                                               static_cast<size_t>(3) * gdn_conv_dim * 2) +
+                        static_cast<size_t>(num_qsa_layers) * 3 * cfg.indexer_head_dim * 2 +
+                        static_cast<size_t>(9) * cfg.hc_hidden() * 2 + 16);
+                }
                 size_t budget = static_cast<size_t>(static_cast<double>(free_b) * util);
                 size_t kv_budget = (budget > state_ws_reserve) ? (budget - state_ws_reserve) : (512ull * 1024 * 1024);
                 int32_t total_kv_layers = num_qsa_layers + (mtp.w.present ? 1 : 0);
@@ -1505,13 +1601,15 @@ public:
             std::fprintf(stderr,
                          "[qwen4_engine] READY in %.2fs | soc=%s TP=%d EP=%d L=%d (GDN=%d QSA=%d) "
                          "PLE=%d E_loc=%d kv_pages=%d max_ctx=%d free_hbm=%u/%u MiB "
-                         "graphs=%zu lc_graphs=%zu mtp=%d (v_graphs=%zu m_graphs=%zu) sampler=%d\n",
+                         "graphs=%zu lc_graphs=%zu mtp=%d (v_graphs=%zu m_graphs=%zu) apc_ckpts=%d (fused_conv=%d) sampler=%d\n",
                          total_s, info.soc_name, world_size, world_size,
                          cfg.num_hidden_layers, num_gdn_layers, num_qsa_layers,
                          ple.present ? 1 : 0, e_per_rank, num_kv_pages, max_model_len,
                          free_vram_mb, total_vram_mb, decode_graphs.size(),
                          longctx_decode_graphs.size(), num_spec_tokens,
                          verify_graphs.size(), mtp.full_graphs.size(),
+                         num_recurrent_checkpoints,
+                         ops.has_q4_gdn_apc_save() ? 1 : 0,
                          ops.q4_tp_sample_prep ? 1 : 0);
         }
         return true;
@@ -1761,6 +1859,60 @@ public:
             mtp.pending_tail_pos.assign(static_cast<size_t>(max_seqs), -1);
         }
 
+        // Hybrid APC (5-state recurrent checkpoint pools + staging buffers)
+        if (num_recurrent_checkpoints > 0) {
+            size_t n_ckpt = static_cast<size_t>(num_recurrent_checkpoints);
+            size_t apc_ssm_l = n_ckpt * n_v_local * 128 * 128 * 4;
+            size_t apc_cnv_l = n_ckpt * 3 * gdn_conv_dim * 2;
+            size_t apc_ikt_l = n_ckpt * (cfg.indexer_compress_ratio - 1) * cfg.indexer_head_dim * 2;
+
+            apc.gdn_ssm_slab     = dalloc(static_cast<size_t>(num_gdn_layers) * apc_ssm_l, true);
+            apc.gdn_conv_slab    = dalloc(static_cast<size_t>(num_gdn_layers) * apc_cnv_l, true);
+            apc.idx_k_tails_slab = dalloc(static_cast<size_t>(num_qsa_layers) * apc_ikt_l, true);
+            apc.gdn_ssm_states.resize(num_gdn_layers);
+            apc.gdn_conv_states.resize(num_gdn_layers);
+            apc.idx_k_tails.resize(num_qsa_layers);
+            for (int32_t l = 0; l < num_gdn_layers; ++l) {
+                apc.gdn_ssm_states[l]  = q4_byte_off(apc.gdn_ssm_slab,  static_cast<size_t>(l) * apc_ssm_l);
+                apc.gdn_conv_states[l] = q4_byte_off(apc.gdn_conv_slab, static_cast<size_t>(l) * apc_cnv_l);
+            }
+            for (int32_t l = 0; l < num_qsa_layers; ++l) {
+                apc.idx_k_tails[l] = q4_byte_off(apc.idx_k_tails_slab, static_cast<size_t>(l) * apc_ikt_l);
+            }
+            apc.ple_conv_state = dalloc(n_ckpt * 9 * hc_h * 2, true);
+            apc.ple_tok_hist   = dalloc(n_ckpt * 2 * 8, false);
+            {
+                std::vector<int64_t> init_apc_h(n_ckpt * 2, cfg.eos_token_id);
+                q4_acl_check(rt.aclrtMemcpy(apc.ple_tok_hist, init_apc_h.size() * 8,
+                                            init_apc_h.data(), init_apc_h.size() * 8,
+                                            ACL_MEMCPY_HOST_TO_DEVICE), "H2D apc ple_tok_hist", rank);
+            }
+
+            apc.zero_ple_row  = dalloc(static_cast<size_t>(9) * hc_h * 2, true);
+            apc.zero_gdn_conv = dalloc(static_cast<size_t>(3) * gdn_conv_dim * 2, true);
+            {
+                int64_t eos2[2] = {cfg.eos_token_id, cfg.eos_token_id};
+                apc.eos_i64_dev = upload_raw(eos2, sizeof(eos2));
+            }
+
+            apc.restore_dst_npu = dalloc(static_cast<size_t>(max_seqs) * 4, true);
+            apc.restore_src_npu = dalloc(static_cast<size_t>(max_seqs) * 4, true);
+            apc.h_restore_dst   = halloc_pinned<int32_t>(max_seqs);
+            apc.h_restore_src   = halloc_pinned<int32_t>(max_seqs);
+
+            apc.conv_src_rows_npu = dalloc(static_cast<size_t>(ApcState::MAX_CKPTS) * 4, true);
+            apc.conv_dst_ids_npu  = dalloc(static_cast<size_t>(ApcState::MAX_CKPTS) * 4, true);
+            apc.h_conv_src_rows   = halloc_pinned<int32_t>(ApcState::MAX_CKPTS);
+            apc.h_conv_dst_ids    = halloc_pinned<int32_t>(ApcState::MAX_CKPTS);
+
+            apc.max_segs       = max_seqs + ApcState::MAX_CKPTS + 16;
+            apc.seg_qsl_npu    = dalloc(static_cast<size_t>(apc.max_segs) * 2 * 4, true);
+            apc.seg_rslots_npu = dalloc(static_cast<size_t>(apc.max_segs) * 4, true);
+            apc.h_seg_qsl      = halloc_pinned<int32_t>(static_cast<size_t>(apc.max_segs) * 2);
+            apc.h_seg_rslots   = halloc_pinned<int32_t>(apc.max_segs);
+            apc.idx_k_tail_dirty.assign(n_ckpt, 0u);
+        }
+
         q4_acl_check(rt.aclrtSynchronizeStream(stream), "alloc sync", rank);
     }
 
@@ -1981,7 +2133,8 @@ public:
         bool is_decode,
         bool is_longctx,
         int32_t max_kv_len,
-        bool save_states = false)
+        bool save_states = false,
+        const ApcSavePlan* apc_plan = nullptr)
     {
         int32_t H = cfg.hidden_size;
         int32_t hc_h = cfg.hc_hidden();
@@ -1989,6 +2142,7 @@ public:
         const void* tts_ptr = is_decode ? decode_tok_to_seq_npu : tok_to_seq_npu;
         int32_t qsa_splits = choose_qsa_splits(rows, is_decode, is_longctx, max_kv_len);
         const uint32_t save_flag = save_states ? RAWOPS_Q4_SAVE_STATES : 0u;
+        const bool has_apc = (apc_plan != nullptr && apc_plan->has_saves);
 
         // 1. Token embedding + 4-stream broadcast
         {
@@ -2024,6 +2178,23 @@ public:
 
             // Layer-1 PLE before Layer-1 attn_hc norm
             if (i == cfg.ple_layer_idx && ple.present) {
+                if (has_apc) {
+                    // Save PLE tok_hist [prev2, prev1] BEFORE q4_ple_ngram_lookup mutates ple_tok_hist[slot]
+                    for (const auto& ck : apc_plan->ckpts) {
+                        void* dst = q4_byte_off(apc.ple_tok_hist, static_cast<size_t>(ck.cid) * 16);
+                        if (ck.rel >= 1) {
+                            d2d_async(dst, q4_cbyte_off(token_ids_npu, static_cast<size_t>(ck.abs_row - 1) * 8), 16);
+                        } else {
+                            const void* src_prev2 = (ck.abs_pos == 0)
+                                ? apc.eos_i64_dev
+                                : q4_cbyte_off(ple_tok_hist, static_cast<size_t>(ck.slot) * 16 + 8);
+                            d2d_async(dst, src_prev2, 8);
+                            d2d_async(q4_byte_off(dst, 8),
+                                      q4_cbyte_off(token_ids_npu, static_cast<size_t>(ck.abs_row) * 8), 8);
+                        }
+                    }
+                }
+
                 rawops_q4_ple_ngram_desc_t pd{};
                 pd.struct_size = sizeof(pd);
                 pd.flags = save_flag;
@@ -2068,6 +2239,29 @@ public:
                 gd.eps = cfg.rms_norm_eps;
                 gd.max_aiv = static_cast<int32_t>(info.aiv_cores);
                 q4_op_check(ops.q4_ple_gate_norm(&gd, stream), "q4_ple_gate_norm");
+
+                if (has_apc) {
+                    // Save PLE conv_state [9, hc_hidden] BEFORE q4_ple_dilated_conv1d_add mutates ple_conv_state[slot]
+                    const size_t row_b = static_cast<size_t>(hc_h) * 2;
+                    for (const auto& ck : apc_plan->ckpts) {
+                        void* dst = q4_byte_off(apc.ple_conv_state, static_cast<size_t>(ck.cid) * 9 * row_b);
+                        if (ck.rel >= 8) {
+                            d2d_async(dst, q4_cbyte_off(ple_gvn_buf, static_cast<size_t>(ck.abs_row - 8) * row_b),
+                                      9 * row_b);
+                        } else {
+                            int32_t n_cur = ck.rel + 1;
+                            int32_t n_old = 9 - n_cur;
+                            const void* src_old = (ck.start_pos == 0)
+                                ? apc.zero_ple_row
+                                : q4_cbyte_off(ple_conv_state,
+                                               (static_cast<size_t>(ck.slot) * 9 + static_cast<size_t>(9 - n_old)) * row_b);
+                            d2d_async(dst, src_old, static_cast<size_t>(n_old) * row_b);
+                            d2d_async(q4_byte_off(dst, static_cast<size_t>(n_old) * row_b),
+                                      q4_cbyte_off(ple_gvn_buf, static_cast<size_t>(ck.beg) * row_b),
+                                      static_cast<size_t>(n_cur) * row_b);
+                        }
+                    }
+                }
 
                 rawops_q4_ple_conv_desc_t cd{};
                 cd.struct_size = sizeof(cd);
@@ -2143,6 +2337,28 @@ public:
                 qpd.max_aiv = static_cast<int32_t>(info.aiv_cores);
                 qpd.save_idx_k_tails = save_states ? save_idx_k_tails[ql] : nullptr;
                 q4_op_check(ops.q4_qsa_prologue(&qpd, stream), "q4_qsa_prologue");
+
+                if (has_apc) {
+                    const size_t tail_b =
+                        static_cast<size_t>(cfg.indexer_compress_ratio - 1) * cfg.indexer_head_dim * 2;
+                    for (const auto& ck : apc_plan->ckpts) {
+                        if (((ck.abs_pos + 1) % cfg.indexer_compress_ratio) != 0) {
+                            if (ck.abs_row == ck.end - 1) {
+                                d2d_async(
+                                    q4_byte_off(apc.idx_k_tails[ql], static_cast<size_t>(ck.cid) * tail_b),
+                                    q4_cbyte_off(idx_k_tails[ql], static_cast<size_t>(ck.slot) * tail_b),
+                                    tail_b);
+                                if (ql == num_qsa_layers - 1) apc.idx_k_tail_dirty[ck.cid] = 1u;
+                            }
+                        } else if (apc.idx_k_tail_dirty[ck.cid] != 0u) {
+                            d2d_async(
+                                q4_byte_off(apc.idx_k_tails[ql], static_cast<size_t>(ck.cid) * tail_b),
+                                apc.zero_gdn_conv,
+                                tail_b);
+                            if (ql == num_qsa_layers - 1) apc.idx_k_tail_dirty[ck.cid] = 0u;
+                        }
+                    }
+                }
 
                 const void* sparse_ptr = nullptr;
                 int32_t sparse_k = 0;
@@ -2268,7 +2484,7 @@ public:
                 int32_t gl = gdn.gdn_idx;
                 emit_gemm_nz_nt(hc_mixed_buf, gdn.w_qkvzba_nz, qkv_proj_buf, rows, gdn_proj_dim_pad, H);
 
-                if (is_decode && enable_gdn_fused && !save_states) {
+                if (is_decode && enable_gdn_fused && !save_states && !has_apc) {
                     rawops_q4_gdn_decode_fused_desc_t fd{};
                     fd.struct_size = sizeof(fd);
                     fd.qkvzba = qkv_proj_buf;
@@ -2291,9 +2507,42 @@ public:
                     fd.max_aiv = static_cast<int32_t>(info.aiv_cores);
                     q4_op_check(ops.q4_gdn_decode_fused(&fd, stream), "q4_gdn_decode_fused");
                 } else {
+                    const int32_t n_apc_ckpts = has_apc ? static_cast<int32_t>(apc_plan->ckpts.size()) : 0;
+                    const bool use_fused_apc_conv =
+                        has_apc && ops.has_q4_gdn_apc_save() && !save_states && !is_decode &&
+                        rows >= 16 && num_seqs <= 512 &&
+                        apc_plan->all_gdn_conv_fast && n_apc_ckpts > 0 && n_apc_ckpts <= ApcState::MAX_CKPTS;
+
+                    if (has_apc && !use_fused_apc_conv) {
+                        // Fallback D2D GDN conv checkpoint save BEFORE q4_gdn_conv1d mutates gdn_conv_states[gl][slot]
+                        const size_t conv_row_b = static_cast<size_t>(gdn_conv_dim) * 2;
+                        const size_t proj_row_b = static_cast<size_t>(gdn_proj_dim_pad) * 2;
+                        for (const auto& ck : apc_plan->ckpts) {
+                            void* dst_base = q4_byte_off(apc.gdn_conv_states[gl],
+                                                         static_cast<size_t>(ck.cid) * 3 * conv_row_b);
+                            for (int32_t j = 0; j < 3; ++j) {
+                                int32_t src_rel = ck.rel - (2 - j);
+                                const void* src_p = nullptr;
+                                if (src_rel >= 0) {
+                                    src_p = q4_cbyte_off(qkv_proj_buf,
+                                                         static_cast<size_t>(ck.beg + src_rel) * proj_row_b);
+                                } else if (ck.start_pos == 0) {
+                                    src_p = apc.zero_gdn_conv;
+                                } else {
+                                    int32_t pre_row = 3 + src_rel;  // 1 or 2
+                                    src_p = q4_cbyte_off(gdn_conv_states[gl],
+                                                         (static_cast<size_t>(ck.slot) * 3 + static_cast<size_t>(pre_row)) * conv_row_b);
+                                }
+                                d2d_async(q4_byte_off(dst_base, static_cast<size_t>(j) * conv_row_b),
+                                          src_p, conv_row_b);
+                            }
+                        }
+                    }
+
                     rawops_q4_gdn_conv_desc_t gcd{};
                     gcd.struct_size = sizeof(gcd);
-                    gcd.flags = (enable_gdn_fused ? RAWOPS_Q4_GDN_RING4 : 0u) | save_flag;
+                    gcd.flags = (enable_gdn_fused ? RAWOPS_Q4_GDN_RING4 : 0u) | save_flag |
+                                (use_fused_apc_conv ? RAWOPS_Q4_GDN_APC_SAVE : 0u);
                     gcd.qkvzba = qkv_proj_buf;
                     gcd.conv_w = gdn.conv_w;
                     gcd.conv_states = gdn_conv_states[gl];
@@ -2308,9 +2557,105 @@ public:
                     gcd.is_decode = is_decode ? 1 : 0;
                     gcd.max_aiv = static_cast<int32_t>(info.aiv_cores);
                     gcd.save_conv_states = save_states ? save_gdn_conv_states[gl] : nullptr;
+                    gcd.apc_conv_states  = use_fused_apc_conv ? apc.gdn_conv_states[gl] : nullptr;
+                    gcd.apc_src_rows_i32 = use_fused_apc_conv ? apc.conv_src_rows_npu : nullptr;
+                    gcd.apc_dst_ids_i32  = use_fused_apc_conv ? apc.conv_dst_ids_npu : nullptr;
+                    gcd.num_apc_ckpts    = use_fused_apc_conv ? n_apc_ckpts : 0;
                     q4_op_check(ops.q4_gdn_conv1d(&gcd, stream), "q4_gdn_conv1d");
 
-                    if (!save_states && !is_decode && enable_gdn_cube && ops.q4_gdn_prefill_cube != nullptr &&
+                    if (has_apc) {
+                        // Segmented GDN SSM recurrence + checkpoint D2D snapshot at each APC boundary
+                        const size_t ssm_slot_b = static_cast<size_t>(n_v_local) * 128 * 128 * 4;
+                        const size_t del_slot_b = static_cast<size_t>(n_v_local) * 3 * 264 * 4;
+                        const size_t conv_row_b = static_cast<size_t>(gdn_conv_dim) * 2;
+                        const size_t proj_row_b = static_cast<size_t>(gdn_proj_dim_pad) * 2;
+                        const size_t out_row_b  = static_cast<size_t>(n_v_local) * cfg.linear_value_head_dim * 2;
+
+                        for (const auto& seg : apc_plan->segs) {
+                            const int32_t seg_len = seg.end - seg.beg;
+                            if (seg_len <= 0) continue;
+                            const void* seg_qkv_conv = q4_cbyte_off(gdn_conv_out_buf, static_cast<size_t>(seg.beg) * conv_row_b);
+                            const void* seg_qkvzba   = q4_cbyte_off(qkv_proj_buf, static_cast<size_t>(seg.beg) * proj_row_b);
+                            const void* seg_pos      = q4_cbyte_off(positions_npu, static_cast<size_t>(seg.beg) * 4);
+                            void*       seg_y_raw    = q4_byte_off(gdn_y_raw_buf, static_cast<size_t>(seg.beg) * out_row_b);
+                            void*       seg_out      = q4_byte_off(gdn_out_buf, static_cast<size_t>(seg.beg) * out_row_b);
+                            const void* seg_qsl      = q4_cbyte_off(apc.seg_qsl_npu, static_cast<size_t>(seg.seg_idx) * 2 * 4);
+                            const void* seg_rslot    = q4_cbyte_off(apc.seg_rslots_npu, static_cast<size_t>(seg.seg_idx) * 4);
+                            const bool  seg_save_ver = save_states && seg.is_verify;
+
+                            if (!seg_save_ver && enable_gdn_cube && ops.q4_gdn_prefill_cube != nullptr &&
+                                seg_len >= gdn_cube_min_rows)
+                            {
+                                rawops_q4_gdn_prefill_cube_desc_t gdc{};
+                                gdc.struct_size = sizeof(gdc);
+                                gdc.flags = 0u;
+                                gdc.qkv_conv = seg_qkv_conv;
+                                gdc.qkvzba = seg_qkvzba;
+                                gdc.ssm_states = gdn_ssm_states[gl];
+                                gdc.a_log = gdn.a_log;
+                                gdc.dt_bias = gdn.dt_bias;
+                                gdc.norm_w = gdn.norm_w;
+                                gdc.y_raw = seg_y_raw;
+                                gdc.out_bf16 = seg_out;
+                                gdc.qsl_i32 = seg_qsl;
+                                gdc.req_slots_i32 = seg_rslot;
+                                gdc.positions_i32 = seg_pos;
+                                gdc.ws = qsa_cube_ws;
+                                gdc.ws_bytes = qsa_cube_ws_bytes;
+                                gdc.num_seqs = 1;
+                                gdc.num_rows = seg_len;
+                                gdc.n_k = n_k_local;
+                                gdc.n_v = n_v_local;
+                                gdc.conv_dim = gdn_conv_dim;
+                                gdc.proj_dim = gdn_proj_dim_pad;
+                                gdc.eps = cfg.rms_norm_eps;
+                                gdc.gate_is_sigmoid = cfg.gate_is_sigmoid ? 1 : 0;
+                                gdc.max_aic = static_cast<int32_t>(info.aic_cores);
+                                gdc.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                                q4_op_check(ops.q4_gdn_prefill_cube(&gdc, stream), "q4_gdn_prefill_cube(apc)");
+                            } else {
+                                rawops_q4_gdn_rec_desc_t grd{};
+                                grd.struct_size = sizeof(grd);
+                                grd.flags = seg_save_ver ? RAWOPS_Q4_SAVE_STATES : 0u;
+                                grd.qkv_conv = seg_qkv_conv;
+                                grd.qkvzba = seg_qkvzba;
+                                grd.ssm_states = gdn_ssm_states[gl];
+                                grd.a_log = gdn.a_log;
+                                grd.dt_bias = gdn.dt_bias;
+                                grd.norm_w = gdn.norm_w;
+                                grd.out_bf16 = seg_out;
+                                grd.qsl_i32 = seg_qsl;
+                                grd.req_slots_i32 = seg_rslot;
+                                grd.positions_i32 = seg_pos;
+                                grd.y_raw = seg_y_raw;
+                                grd.num_seqs = 1;
+                                grd.num_rows = seg_len;
+                                grd.n_k = n_k_local;
+                                grd.n_v = n_v_local;
+                                grd.conv_dim = gdn_conv_dim;
+                                grd.proj_dim = gdn_proj_dim_pad;
+                                grd.eps = cfg.rms_norm_eps;
+                                grd.gate_is_sigmoid = cfg.gate_is_sigmoid ? 1 : 0;
+                                grd.is_decode = (seg_len == 1 && !seg_save_ver) ? 1 : 0;
+                                grd.v_splits = seg_save_ver ? 1 : choose_gdn_v_splits(1, seg_len == 1);
+                                grd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                                grd.save_ssm_states = seg_save_ver
+                                    ? q4_byte_off(save_gdn_ssm_states[gl], static_cast<size_t>(seg.seq_idx) * ssm_slot_b)
+                                    : nullptr;
+                                grd.save_ssm_deltas = seg_save_ver
+                                    ? q4_byte_off(save_gdn_ssm_deltas[gl], static_cast<size_t>(seg.seq_idx) * del_slot_b)
+                                    : nullptr;
+                                q4_op_check(ops.q4_gdn_recurrence(&grd, stream), "q4_gdn_recurrence(apc)");
+                            }
+
+                            if (seg.cid >= 0) {
+                                d2d_async(
+                                    q4_byte_off(apc.gdn_ssm_states[gl], static_cast<size_t>(seg.cid) * ssm_slot_b),
+                                    q4_cbyte_off(gdn_ssm_states[gl], static_cast<size_t>(seg.slot) * ssm_slot_b),
+                                    ssm_slot_b);
+                            }
+                        }
+                    } else if (!save_states && !is_decode && enable_gdn_cube && ops.q4_gdn_prefill_cube != nullptr &&
                         rows >= gdn_cube_min_rows && num_seqs > 0 && (rows / num_seqs) >= 32) {
                         rawops_q4_gdn_prefill_cube_desc_t gdc{};
                         gdc.struct_size = sizeof(gdc);
@@ -2545,6 +2890,37 @@ public:
         bd.hc_hidden = cfg.hc_hidden();
         bd.max_aiv = static_cast<int32_t>(info.aiv_cores);
         q4_op_check(ops.q4_batch_rollback_states(&bd, stream), "q4_batch_rollback_states");
+    }
+
+    // Single-launch direct full-state restore of all 5 recurrent state families from Hybrid APC pools
+    void emit_apc_restore(int32_t num_rest) {
+        if (num_rest <= 0 || num_recurrent_checkpoints <= 0) return;
+        rawops_q4_batch_rollback_desc_t bd{};
+        bd.struct_size = sizeof(bd);
+        bd.ssm_states = gdn_ssm_slab;
+        bd.save_ssm_states = apc.gdn_ssm_slab;
+        bd.save_ssm_deltas = nullptr;  // direct full-state copy mode
+        bd.conv_states = gdn_conv_slab;
+        bd.save_conv_states = apc.gdn_conv_slab;
+        bd.idx_k_tails = idx_k_tails_slab;
+        bd.save_idx_k_tails = apc.idx_k_tails_slab;
+        bd.ple_conv_state = ple_conv_state;
+        bd.save_ple_conv = apc.ple_conv_state;
+        bd.ple_tok_hist = ple_tok_hist;
+        bd.save_ple_hist = apc.ple_tok_hist;
+        bd.dst_slots_i32 = apc.restore_dst_npu;
+        bd.src_slots_i32 = apc.restore_src_npu;
+        bd.num_rb = num_rest;
+        bd.n_gdn_layers = num_gdn_layers;
+        bd.n_qsa_layers = num_qsa_layers;
+        bd.max_slots_state = max_seqs + 1;
+        bd.max_slots_save = num_recurrent_checkpoints;
+        bd.max_slots_save_ssm = num_recurrent_checkpoints;
+        bd.n_v = n_v_local;
+        bd.conv_dim = gdn_conv_dim;
+        bd.hc_hidden = cfg.hc_hidden();
+        bd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+        q4_op_check(ops.q4_batch_rollback_states(&bd, stream), "q4_batch_rollback_states(apc_restore)");
     }
 
     void emit_mtp_lm_head_top1(
@@ -3304,6 +3680,7 @@ public:
         const int32_t* pt_p,
         int32_t num_seqs,
         bool is_decode_step,
+        const std::vector<uint8_t>& restored_seqs,
         std::unordered_map<int32_t, std::vector<int32_t>>& out_drafts)
     {
         out_drafts.clear();
@@ -3322,7 +3699,8 @@ public:
             if (end <= beg) continue;
             int32_t sl = slot_p[beg];
             step_slots.push_back(sl);
-            if (pos_p[beg] == 0) {
+            bool is_rest = (!restored_seqs.empty() && restored_seqs[s] != 0u);
+            if (pos_p[beg] == 0 || is_rest) {
                 mtp.bypassed_slots.erase(sl);
                 if (sl >= 0 && sl < max_seqs) mtp.pending_tail_pos[sl] = -1;
             }
@@ -3399,7 +3777,8 @@ public:
 
             auto vit = by_seq.find(s);
             const VerifiedSeq* vseq = (vit != by_seq.end()) ? vit->second : nullptr;
-            bool is_cont_pf = (start_pos > 0) && (vseq == nullptr || vseq->rows.size() == 1);
+            bool is_rest = (!restored_seqs.empty() && restored_seqs[s] != 0u);
+            bool is_cont_pf = (!is_rest) && (start_pos > 0) && (vseq == nullptr || vseq->rows.size() == 1);
 
             // Flush previous chunk's pending tail token (1 row, kv_cache_only)
             int32_t prev_pos = (req_slot >= 0 && req_slot < max_seqs) ? mtp.pending_tail_pos[req_slot] : -1;
@@ -4185,8 +4564,9 @@ public:
         // Identify multi-sample verify sequences directly from qsl & sample_rows so mixed
         // prefill+verify steps (--spec-mixed-prefill) also save & roll back recurrent states!
         bool has_verify_seq = false;
+        std::vector<int32_t> seq_sc;
         if (is_speculative && !is_decode && num_sample > 0) {
-            std::vector<int32_t> seq_sc(static_cast<size_t>(num_seqs), 0);
+            seq_sc.assign(static_cast<size_t>(num_seqs), 0);
             for (int32_t i = 0; i < num_sample; ++i) {
                 int32_t sr = srow_p[i];
                 if (sr < 0 || sr >= total_tokens) continue;
@@ -4201,11 +4581,79 @@ public:
                         break;
                     }
                 }
-                if (has_verify_seq) break;
             }
         }
         bool is_spec_verify = has_verify_seq;
-        bool is_pure_verify = has_verify_seq && (num_sample == total_tokens) && (total_tokens > num_seqs);
+
+        // Hybrid APC: inspect compressor_slot_ids (restore) & replay_mask (checkpoint saves).
+        // NOTE: xe-scheduler skips overwriting these two SHM arrays on STEP_FLAG_DECODE_ONLY
+        // fast-path steps (2-slot ping-pong ring), so they MUST be ignored when DECODE_ONLY is set!
+        int32_t n_apc_restore = 0;
+        std::vector<uint8_t> restored_seqs;
+        ApcSavePlan apc_plan;
+        if (num_recurrent_checkpoints > 0 && ((hdr.flags & STEP_FLAG_DECODE_ONLY) == 0)) {
+            const int32_t* restore_p = shm.plan_compressor_slot_ids(hdr.step_id);
+            const uint8_t* replay_p  = shm.plan_replay_mask(hdr.step_id);
+            for (int32_t s = 0; s < num_seqs; ++s) {
+                int32_t cid = restore_p[s];
+                if (cid >= 0 && cid < num_recurrent_checkpoints) {
+                    if (restored_seqs.empty()) restored_seqs.assign(static_cast<size_t>(num_seqs), 0u);
+                    restored_seqs[s] = 1u;
+                    int32_t beg = is_decode ? s : qsl_p[s];
+                    apc.h_restore_dst[n_apc_restore] = slot_p[beg];
+                    apc.h_restore_src[n_apc_restore] = cid;
+                    ++n_apc_restore;
+                }
+            }
+            bool any_save = false;
+            for (int32_t t = 0; t < total_tokens; ++t) {
+                if (replay_p[t] < static_cast<uint32_t>(num_recurrent_checkpoints)) {
+                    any_save = true;
+                    break;
+                }
+            }
+            if (any_save) {
+                apc_plan.has_saves = true;
+                apc_plan.all_gdn_conv_fast = true;
+                int32_t seg_idx = 0;
+                for (int32_t s = 0; s < num_seqs; ++s) {
+                    int32_t beg = is_decode ? s : qsl_p[s];
+                    int32_t end = is_decode ? (s + 1) : qsl_p[s + 1];
+                    if (end <= beg) continue;
+                    int32_t sl = slot_p[beg];
+                    int32_t start_pos = pos_p[beg];
+                    bool seq_is_ver = is_spec_verify && !seq_sc.empty() && seq_sc[s] > 1;
+                    int32_t seg_start = beg;
+                    for (int32_t t = beg; t < end; ++t) {
+                        uint8_t rv = replay_p[t];
+                        if (rv < static_cast<uint32_t>(num_recurrent_checkpoints)) {
+                            int32_t cid = static_cast<int32_t>(rv);
+                            int32_t rel = t - beg;
+                            if (rel < 2) apc_plan.all_gdn_conv_fast = false;
+                            apc_plan.ckpts.push_back(
+                                ApcCheckpointEntry{s, sl, beg, end, start_pos, rel, t, pos_p[t], cid});
+                            apc_plan.segs.push_back(
+                                ApcGdnSegment{s, sl, seg_start, t + 1, cid, seg_idx++, false});
+                            seg_start = t + 1;
+                        }
+                    }
+                    if (seg_start < end) {
+                        apc_plan.segs.push_back(
+                            ApcGdnSegment{s, sl, seg_start, end, -1, seg_idx++, seq_is_ver && (seg_start == beg)});
+                    }
+                }
+                if (static_cast<int32_t>(apc_plan.ckpts.size()) > ApcState::MAX_CKPTS ||
+                    static_cast<int32_t>(apc_plan.segs.size()) > apc.max_segs) {
+                    std::fprintf(stderr, "[qwen4_engine][rank=%d] FATAL APC plan overflow ckpts=%zu segs=%zu\n",
+                                 rank, apc_plan.ckpts.size(), apc_plan.segs.size());
+                    std::exit(2);
+                }
+            }
+        }
+        const bool has_apc_work = (n_apc_restore > 0) || apc_plan.has_saves;
+        if (n_apc_restore > 0) use_dev_tok = false;
+        bool is_pure_verify = has_verify_seq && !has_apc_work &&
+                              (num_sample == total_tokens) && (total_tokens > num_seqs);
 
         int32_t max_kv_len = 1;
         for (int32_t s = 0; s < num_seqs; ++s) {
@@ -4417,7 +4865,7 @@ public:
 
         int32_t bucket = 0;
         aclmdlRI chosen_graph = nullptr;
-        if (is_decode && num_sample == num_seqs) {
+        if (is_decode && num_sample == num_seqs && !has_apc_work) {
             if (!is_longctx) {
                 bucket = select_decode_bucket(num_seqs);
                 if (bucket > 0) chosen_graph = decode_graphs[bucket];
@@ -4576,7 +5024,33 @@ public:
                 h2d(token_ids_npu, h_tokens, static_cast<size_t>(total_tokens) * 8);
             }
 
-            emit_forward_backbone(total_tokens, num_seqs, is_decode, is_longctx, max_kv_len, is_spec_verify);
+            // Hybrid APC: single-launch 5-state restore BEFORE backbone forward
+            if (n_apc_restore > 0) {
+                h2d(apc.restore_dst_npu, apc.h_restore_dst, static_cast<size_t>(n_apc_restore) * 4);
+                h2d(apc.restore_src_npu, apc.h_restore_src, static_cast<size_t>(n_apc_restore) * 4);
+                emit_apc_restore(n_apc_restore);
+            }
+            // Hybrid APC: stage segment & fused GDN conv save metadata ONCE before 48-layer loop
+            if (apc_plan.has_saves) {
+                for (const auto& seg : apc_plan.segs) {
+                    apc.h_seg_qsl[seg.seg_idx * 2 + 0] = 0;
+                    apc.h_seg_qsl[seg.seg_idx * 2 + 1] = seg.end - seg.beg;
+                    apc.h_seg_rslots[seg.seg_idx] = seg.slot;
+                }
+                h2d(apc.seg_qsl_npu, apc.h_seg_qsl, apc_plan.segs.size() * 2 * 4);
+                h2d(apc.seg_rslots_npu, apc.h_seg_rslots, apc_plan.segs.size() * 4);
+                if (apc_plan.all_gdn_conv_fast && !apc_plan.ckpts.empty()) {
+                    for (size_t ci = 0; ci < apc_plan.ckpts.size(); ++ci) {
+                        apc.h_conv_src_rows[ci] = apc_plan.ckpts[ci].abs_row;
+                        apc.h_conv_dst_ids[ci]  = apc_plan.ckpts[ci].cid;
+                    }
+                    h2d(apc.conv_src_rows_npu, apc.h_conv_src_rows, apc_plan.ckpts.size() * 4);
+                    h2d(apc.conv_dst_ids_npu, apc.h_conv_dst_ids, apc_plan.ckpts.size() * 4);
+                }
+            }
+
+            emit_forward_backbone(total_tokens, num_seqs, is_decode, is_longctx, max_kv_len,
+                                  is_spec_verify, apc_plan.has_saves ? &apc_plan : nullptr);
 
             if (num_sample > 0) {
                 const void* samp_h = hc_mixed_buf;
@@ -4688,7 +5162,8 @@ public:
             }
 
             std::unordered_map<int32_t, std::vector<int32_t>> drafts;
-            run_mtp_draft_eager(verified, tok_p, pos_p, slot_p, qsl_p, pt_p, num_seqs, is_decode, drafts);
+            run_mtp_draft_eager(verified, tok_p, pos_p, slot_p, qsl_p, pt_p, num_seqs, is_decode,
+                                restored_seqs, drafts);
             // Ensure rollback stream is drained even if drafts was empty (e.g. bypassed)
             if (drafts.empty()) {
                 q4_acl_check(rt.aclrtSynchronizeStream(stream), "spec post-rollback sync", rank);

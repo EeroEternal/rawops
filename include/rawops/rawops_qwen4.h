@@ -221,7 +221,17 @@ typedef struct rawops_q4_ple_conv_desc_t {
 } rawops_q4_ple_conv_desc_t;
 
 // 14. GDN causal conv1d
-#define RAWOPS_Q4_GDN_RING4 (1u << 0)
+//     RAWOPS_Q4_GDN_APC_SAVE contract (when num_apc_ckpts > 0):
+//       - Requires !is_decode, !(flags & RAWOPS_Q4_SAVE_STATES), num_rows >= 16,
+//         1 <= num_seqs <= 512, 0 <= num_apc_ckpts <= 1024, conv_dim divisible by
+//         prefill chunk (1280/640/512/256), conv_dim <= proj_dim <= INT32_MAX / 2,
+//         and non-NULL apc_conv_states / apc_src_rows_i32 / apc_dst_ids_i32.
+//       - Preconditions: every apc_src_rows_i32[i] must lie in [seq_beg + 2, seq_end - 1]
+//         (3rd row through last row of its owning sequence) so [abs_row - 2 .. abs_row]
+//         stays within that sequence; every apc_dst_ids_i32[i] must be a valid,
+//         pairwise-distinct checkpoint pool index in [0, n_ckpt).
+#define RAWOPS_Q4_GDN_RING4    (1u << 0)
+#define RAWOPS_Q4_GDN_APC_SAVE (1u << 2)
 
 typedef struct rawops_q4_gdn_conv_desc_t {
     uint32_t    struct_size;
@@ -241,6 +251,11 @@ typedef struct rawops_q4_gdn_conv_desc_t {
     int32_t     max_aiv;
     int32_t     reserved;
     void*       save_conv_states; // optional [save_slots, 3, conv_dim] BF16 when flags & RAWOPS_Q4_SAVE_STATES
+    void*       apc_conv_states;  // optional [n_ckpt, 3, conv_dim] BF16 when flags & RAWOPS_Q4_GDN_APC_SAVE
+    const void* apc_src_rows_i32; // optional [num_apc_ckpts] I32 in [seq_beg + 2, seq_end - 1]
+    const void* apc_dst_ids_i32;  // optional [num_apc_ckpts] I32 pairwise-distinct checkpoint pool IDs
+    int32_t     num_apc_ckpts;    // 0..1024 when flags & RAWOPS_Q4_GDN_APC_SAVE
+    int32_t     reserved2;
 } rawops_q4_gdn_conv_desc_t;
 
 // 15. GDN delta recurrence + gated RMSNorm (supports zero-SyncAll Dv-split when v_splits in {2,4,8} and y_raw != NULL)
@@ -697,7 +712,12 @@ typedef struct rawops_q4_extract_top1_desc_t {
     int32_t     reserved;
 } rawops_q4_extract_top1_desc_t;
 
+// Optional Qwen4 feature capability bitmask (queried via optional dlsym "rawops_q4_capabilities";
+// absent in older .so -> treat as 0 and fall back to host/D2D paths).
+#define RAWOPS_Q4_CAP_GDN_APC_SAVE (1ull << 0)
+
 // C-ABI v6 entry points (all <= 2 pointer args)
+uint64_t rawops_q4_capabilities(void);
 int32_t rawops_q4_bf16_nd_to_nz(const rawops_q4_nd_to_nz_desc_t* desc, void* stream);
 int32_t rawops_q4_quant_pack_w8a8_nz(const rawops_q4_quant_pack_w8a8_desc_t* desc, void* stream);
 int32_t rawops_q4_embed_hc_expand(const rawops_q4_embed_desc_t* desc, void* stream);

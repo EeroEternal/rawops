@@ -739,6 +739,214 @@ bool test_stage_verify_rollback_mtp(aclrtStream st) {
     return ok;
 }
 
+bool test_apc_gdn_conv_and_direct_restore(aclrtStream st) {
+    bool ok = true;
+    const int32_t rows = 64, conv_dim = 1280, proj_dim = 2080;
+    const int32_t max_slots = 4, n_ckpt = 8, n_v = 6, hc_hidden = 1024;
+    std::mt19937 rng(2027);
+    std::uniform_int_distribution<int32_t> idist(0, 65535);
+
+    std::vector<uint16_t> h_qkv(rows * proj_dim), h_cw(4 * conv_dim, f32_to_bf16(0.25f));
+    for (auto& v : h_qkv) v = static_cast<uint16_t>(idist(rng));
+    std::vector<int32_t> h_qsl = {0, rows}, h_rslots = {1}, h_pos(rows);
+    for (int32_t i = 0; i < rows; ++i) h_pos[i] = i;
+    std::vector<int32_t> h_apc_src = {15, 31, 63}, h_apc_dst = {2, 5, 7};
+
+    DevBuf d_qkv(h_qkv.size() * 2), d_cw(h_cw.size() * 2), d_out(rows * conv_dim * 2);
+    DevBuf d_conv(max_slots * 3 * conv_dim * 2), d_apc_conv(n_ckpt * 3 * conv_dim * 2);
+    DevBuf d_qsl(8), d_rslots(4), d_pos(rows * 4), d_asrc(12), d_adst(12);
+    d_qkv.h2d(h_qkv.data(), h_qkv.size() * 2);
+    d_cw.h2d(h_cw.data(), h_cw.size() * 2);
+    d_qsl.h2d(h_qsl.data(), 8);
+    d_rslots.h2d(h_rslots.data(), 4);
+    d_pos.h2d(h_pos.data(), rows * 4);
+    d_asrc.h2d(h_apc_src.data(), 12);
+    d_adst.h2d(h_apc_dst.data(), 12);
+
+    // Capability bit & contract checks for rawops_q4_gdn_conv1d / RAWOPS_Q4_GDN_APC_SAVE
+    ok &= check((rawops_q4_capabilities() & RAWOPS_Q4_CAP_GDN_APC_SAVE) != 0ull,
+                "rawops_q4_capabilities advertises RAWOPS_Q4_CAP_GDN_APC_SAVE");
+    {
+        rawops_q4_gdn_conv_desc_t base{};
+        base.struct_size = sizeof(base);
+        base.flags = RAWOPS_Q4_GDN_APC_SAVE;
+        base.qkvzba = d_qkv.ptr; base.conv_w = d_cw.ptr; base.conv_states = d_conv.ptr; base.out_bf16 = d_out.ptr;
+        base.qsl_i32 = d_qsl.ptr; base.req_slots_i32 = d_rslots.ptr; base.positions_i32 = d_pos.ptr;
+        base.num_seqs = 1; base.num_rows = rows; base.conv_dim = conv_dim; base.proj_dim = proj_dim;
+        base.is_decode = 0; base.max_aiv = 48;
+        base.apc_conv_states = d_apc_conv.ptr;
+        base.apc_src_rows_i32 = d_asrc.ptr;
+        base.apc_dst_ids_i32 = d_adst.ptr;
+        base.num_apc_ckpts = 3;
+
+        rawops_q4_gdn_conv_desc_t bad = base;
+        bad.flags = RAWOPS_Q4_GDN_APC_SAVE | RAWOPS_Q4_SAVE_STATES;
+        bad.save_conv_states = d_conv.ptr;
+        ok &= check(rawops_q4_gdn_conv1d(&bad, st) == -1, "gdn_conv APC+SAVE conflict rejected");
+
+        bad = base; bad.apc_conv_states = nullptr;
+        ok &= check(rawops_q4_gdn_conv1d(&bad, st) == -1, "gdn_conv APC null dst ptr rejected");
+
+        bad = base; bad.apc_src_rows_i32 = nullptr;
+        ok &= check(rawops_q4_gdn_conv1d(&bad, st) == -1, "gdn_conv APC null src_rows ptr rejected");
+
+        bad = base; bad.apc_dst_ids_i32 = nullptr;
+        ok &= check(rawops_q4_gdn_conv1d(&bad, st) == -1, "gdn_conv APC null dst_ids ptr rejected");
+
+        bad = base; bad.num_rows = 8;
+        ok &= check(rawops_q4_gdn_conv1d(&bad, st) == -1, "gdn_conv APC num_rows<16 rejected");
+
+        bad = base; bad.num_seqs = 513;
+        ok &= check(rawops_q4_gdn_conv1d(&bad, st) == -1, "gdn_conv APC num_seqs>512 rejected");
+
+        bad = base; bad.num_seqs = INT32_MAX;
+        ok &= check(rawops_q4_gdn_conv1d(&bad, st) == -1, "gdn_conv APC num_seqs=INT32_MAX rejected");
+
+        bad = base; bad.num_rows = INT32_MAX;
+        ok &= check(rawops_q4_gdn_conv1d(&bad, st) == -1, "gdn_conv num_rows+7 overflow rejected");
+
+        bad = base; bad.num_rows = INT32_MAX - 8; bad.conv_dim = 102400; bad.proj_dim = 102400;
+        ok &= check(rawops_q4_gdn_conv1d(&bad, st) == -1, "gdn_conv fwd_tasks overflow rejected");
+
+        bad = base; bad.conv_dim = 300; bad.proj_dim = 512;
+        ok &= check(rawops_q4_gdn_conv1d(&bad, st) == -1, "gdn_conv non-divisible conv_dim rejected");
+
+        bad = base; bad.proj_dim = conv_dim - 16;
+        ok &= check(rawops_q4_gdn_conv1d(&bad, st) == -1, "gdn_conv proj_dim<conv_dim rejected");
+
+        bad = base; bad.proj_dim = INT32_MAX;
+        ok &= check(rawops_q4_gdn_conv1d(&bad, st) == -1, "gdn_conv proj_dim stride overflow rejected");
+
+        bad = base; bad.qkvzba = nullptr;
+        ok &= check(rawops_q4_gdn_conv1d(&bad, st) == -1, "gdn_conv null base qkvzba rejected");
+
+        bad = base; bad.num_seqs = 0;
+        ok &= check(rawops_q4_gdn_conv1d(&bad, st) == -1, "gdn_conv APC num_seqs==0 with ckpts>0 rejected");
+
+        // Non-APC > 512 seqs safely falls back to qwen4_gdn_conv1d (must execute without silent skip!)
+        {
+            const int32_t big_seqs = 513;
+            const int32_t cd = 256, pd = 256;
+            std::vector<uint16_t> bqkv(big_seqs * pd, f32_to_bf16(0.5f));
+            std::vector<uint16_t> bcw(4 * cd, f32_to_bf16(0.25f));
+            std::vector<int32_t> bqsl(big_seqs + 1), brs(big_seqs), bpos(big_seqs, 0);
+            for (int32_t s = 0; s <= big_seqs; ++s) bqsl[s] = s;
+            for (int32_t s = 0; s < big_seqs; ++s) brs[s] = s;
+            DevBuf db_qkv(bqkv.size() * 2), db_cw(bcw.size() * 2), db_out(big_seqs * cd * 2);
+            DevBuf db_st(big_seqs * 3 * cd * 2), db_qsl((big_seqs + 1) * 4), db_rs(big_seqs * 4), db_pos(big_seqs * 4);
+            db_qkv.h2d(bqkv.data(), bqkv.size() * 2);
+            db_cw.h2d(bcw.data(), bcw.size() * 2);
+            db_qsl.h2d(bqsl.data(), (big_seqs + 1) * 4);
+            db_rs.h2d(brs.data(), big_seqs * 4);
+            db_pos.h2d(bpos.data(), big_seqs * 4);
+
+            rawops_q4_gdn_conv_desc_t fb{};
+            fb.struct_size = sizeof(fb);
+            fb.flags = 0u;
+            fb.qkvzba = db_qkv.ptr; fb.conv_w = db_cw.ptr; fb.conv_states = db_st.ptr; fb.out_bf16 = db_out.ptr;
+            fb.qsl_i32 = db_qsl.ptr; fb.req_slots_i32 = db_rs.ptr; fb.positions_i32 = db_pos.ptr;
+            fb.num_seqs = big_seqs; fb.num_rows = big_seqs; fb.conv_dim = cd; fb.proj_dim = pd;
+            fb.is_decode = 0; fb.max_aiv = 48;
+            ok &= check(rawops_q4_gdn_conv1d(&fb, st) == 0, "gdn_conv >512 seqs fallback launch");
+            acl_ok(aclrtSynchronizeStream(st), "gdn_conv >512 fallback sync");
+
+            std::vector<uint16_t> bout(big_seqs * cd);
+            db_out.d2h(bout.data(), bout.size() * 2);
+            // Verify last sequence (seq 512) actually got computed (non-zero SiLU(0.5*0.25) > 0)
+            float v_last = bf16_to_f32(bout[(big_seqs - 1) * cd]);
+            ok &= check(v_last > 0.05f && v_last < 0.10f, "gdn_conv >512 seqs fallback computed seq 512");
+        }
+    }
+
+    rawops_q4_gdn_conv_desc_t gcd{};
+    gcd.struct_size = sizeof(gcd);
+    gcd.flags = RAWOPS_Q4_GDN_APC_SAVE;
+    gcd.qkvzba = d_qkv.ptr; gcd.conv_w = d_cw.ptr; gcd.conv_states = d_conv.ptr; gcd.out_bf16 = d_out.ptr;
+    gcd.qsl_i32 = d_qsl.ptr; gcd.req_slots_i32 = d_rslots.ptr; gcd.positions_i32 = d_pos.ptr;
+    gcd.num_seqs = 1; gcd.num_rows = rows; gcd.conv_dim = conv_dim; gcd.proj_dim = proj_dim;
+    gcd.is_decode = 0; gcd.max_aiv = 48;
+    gcd.apc_conv_states = d_apc_conv.ptr;
+    gcd.apc_src_rows_i32 = d_asrc.ptr;
+    gcd.apc_dst_ids_i32 = d_adst.ptr;
+    gcd.num_apc_ckpts = 3;
+    ok &= check(rawops_q4_gdn_conv1d(&gcd, st) == 0, "gdn_conv APC save launch");
+    acl_ok(aclrtSynchronizeStream(st), "gdn_conv APC sync");
+
+    std::vector<uint16_t> h_apc_conv(n_ckpt * 3 * conv_dim);
+    d_apc_conv.d2h(h_apc_conv.data(), h_apc_conv.size() * 2);
+    for (int32_t c = 0; c < 3; ++c) {
+        int32_t r_end = h_apc_src[c];
+        int32_t cid = h_apc_dst[c];
+        for (int32_t j = 0; j < 3; ++j) {
+            int32_t src_r = r_end - 2 + j;
+            for (int32_t col = 0; col < conv_dim; ++col) {
+                if (h_apc_conv[(cid * 3 + j) * conv_dim + col] != h_qkv[src_r * proj_dim + col]) {
+                    std::fprintf(stderr, "FAIL gdn_conv APC mismatch c=%d j=%d col=%d\n", c, j, col);
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Also verify rawops_q4_batch_rollback_states direct full-state copy mode (save_ssm_deltas == NULL)
+    std::vector<float> h_apc_ssm(static_cast<size_t>(n_ckpt) * n_v * 128 * 128);
+    for (size_t i = 0; i < h_apc_ssm.size(); ++i) h_apc_ssm[i] = static_cast<float>((i * 13 + 7) % 997) * 0.01f;
+    DevBuf d_ssm(static_cast<size_t>(max_slots) * n_v * 128 * 128 * 4);
+    DevBuf d_apc_ssm(h_apc_ssm.size() * 4);
+    d_apc_ssm.h2d(h_apc_ssm.data(), h_apc_ssm.size() * 4);
+    DevBuf d_ik(max_slots * 3 * 128 * 2), d_apc_ik(n_ckpt * 3 * 128 * 2);
+    DevBuf d_ple_c(max_slots * 9 * hc_hidden * 2), d_apc_ple_c(n_ckpt * 9 * hc_hidden * 2);
+    DevBuf d_ple_h(max_slots * 2 * 8), d_apc_ple_h(n_ckpt * 2 * 8);
+    std::vector<int64_t> h_apc_ph(n_ckpt * 2);
+    for (int32_t i = 0; i < n_ckpt; ++i) { h_apc_ph[i * 2] = 500 + i; h_apc_ph[i * 2 + 1] = 800 + i; }
+    d_apc_ple_h.h2d(h_apc_ph.data(), h_apc_ph.size() * 8);
+
+    std::vector<int32_t> rd = {2, 0}, rs = {5, 7};
+    DevBuf d_rd(8), d_rs(8);
+    d_rd.h2d(rd.data(), 8); d_rs.h2d(rs.data(), 8);
+
+    rawops_q4_batch_rollback_desc_t rbd{};
+    rbd.struct_size = sizeof(rbd);
+    rbd.ssm_states = d_ssm.ptr; rbd.save_ssm_states = d_apc_ssm.ptr; rbd.save_ssm_deltas = nullptr;
+    rbd.conv_states = d_conv.ptr; rbd.save_conv_states = d_apc_conv.ptr;
+    rbd.idx_k_tails = d_ik.ptr; rbd.save_idx_k_tails = d_apc_ik.ptr;
+    rbd.ple_conv_state = d_ple_c.ptr; rbd.save_ple_conv = d_apc_ple_c.ptr;
+    rbd.ple_tok_hist = d_ple_h.ptr; rbd.save_ple_hist = d_apc_ple_h.ptr;
+    rbd.dst_slots_i32 = d_rd.ptr; rbd.src_slots_i32 = d_rs.ptr;
+    rbd.num_rb = 2; rbd.n_gdn_layers = 1; rbd.n_qsa_layers = 1;
+    rbd.max_slots_state = max_slots; rbd.max_slots_save = n_ckpt; rbd.max_slots_save_ssm = n_ckpt;
+    rbd.n_v = n_v; rbd.conv_dim = conv_dim; rbd.hc_hidden = hc_hidden; rbd.max_aiv = 48;
+    ok &= check(rawops_q4_batch_rollback_states(&rbd, st) == 0, "APC direct restore launch");
+    acl_ok(aclrtSynchronizeStream(st), "APC direct restore sync");
+
+    std::vector<float> h_ssm_out(static_cast<size_t>(max_slots) * n_v * 128 * 128);
+    std::vector<uint16_t> h_conv_out(max_slots * 3 * conv_dim);
+    std::vector<int64_t> h_ph_out(max_slots * 2);
+    d_ssm.d2h(h_ssm_out.data(), h_ssm_out.size() * 4);
+    d_conv.d2h(h_conv_out.data(), h_conv_out.size() * 2);
+    d_ple_h.d2h(h_ph_out.data(), h_ph_out.size() * 8);
+    for (int32_t k = 0; k < 2; ++k) {
+        int32_t dst_sl = rd[k], src_cid = rs[k];
+        size_t ssm_n = static_cast<size_t>(n_v) * 128 * 128;
+        for (size_t i = 0; i < ssm_n; ++i) {
+            if (h_ssm_out[dst_sl * ssm_n + i] != h_apc_ssm[src_cid * ssm_n + i]) {
+                std::fprintf(stderr, "FAIL APC direct restore ssm mismatch k=%d\n", k);
+                return false;
+            }
+        }
+        for (int32_t i = 0; i < 3 * conv_dim; ++i) {
+            if (h_conv_out[dst_sl * 3 * conv_dim + i] != h_apc_conv[src_cid * 3 * conv_dim + i]) {
+                std::fprintf(stderr, "FAIL APC direct restore conv mismatch k=%d\n", k);
+                return false;
+            }
+        }
+        ok &= check(h_ph_out[dst_sl * 2] == 500 + src_cid && h_ph_out[dst_sl * 2 + 1] == 800 + src_cid,
+                    "APC direct restore ple_hist");
+    }
+    if (ok) std::printf("[PASS] test_apc_gdn_conv_and_direct_restore\n");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -753,6 +961,7 @@ int main() {
     ok &= test_mtp_ops(st);
     ok &= test_gdn_delta_rollback(st);
     ok &= test_stage_verify_rollback_mtp(st);
+    ok &= test_apc_gdn_conv_and_direct_restore(st);
 
     aclrtDestroyStream(st);
     aclrtResetDevice(0);
