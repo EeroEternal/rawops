@@ -9,11 +9,11 @@ all: host kernels ref
 
 host: build/host_bench_ftlc
 
-build/host_bench_ftlc: src/host_bench.cpp
+build/host_bench_ftlc: src/host_bench.cpp src/sm120_dispatch.hpp
 	@mkdir -p build
 	$(FTLC) -std=c++23 -O3 -fdlopen -Wall -Wextra $< -o $@
 
-build/host_bench_gxx: src/host_bench.cpp
+build/host_bench_gxx: src/host_bench.cpp src/sm120_dispatch.hpp
 	@mkdir -p build
 	g++ -std=c++23 -O3 -Wall -Wextra $< -ldl -o $@
 
