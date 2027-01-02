@@ -114,12 +114,35 @@ target_link_libraries(rawops_910c PRIVATE
 target_compile_definitions(rawops_910c PRIVATE ${RAWOPS_SOC_DEFS})
 target_compile_options(rawops_910c PRIVATE -O3 -fPIC)
 
-if(RAWOPS_BUILD_QWEN4)
-    ascendc_library(rawops_qwen4_910c_kernels STATIC
-        src/raw_910c_qwen4_util.cpp
+# Reusable static Cube Qwen4 library (GDN prefill, Indexer scoring, Paged GQA/Sparse)
+# with zero symbol overlap against external runtimes' AIV epilogue/reduce kernels.
+option(RAWOPS_BUILD_Q4_CUBE_STATIC "Build reusable static Cube GDN/Indexer/QSA library" ON)
+if(RAWOPS_BUILD_Q4_CUBE_STATIC OR RAWOPS_BUILD_QWEN4)
+    ascendc_library(rawops_910c_q4_cube_kernels STATIC
         src/raw_cube_qsa.cpp
         src/raw_cube_idx.cpp
         src/raw_cube_gdn.cpp
+    )
+    add_library(rawops_910c_q4_cube_static STATIC
+        src/rawops_910c_q4_cube_api.cpp
+    )
+    target_include_directories(rawops_910c_q4_cube_static
+        PUBLIC
+            ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        PRIVATE
+            ${CMAKE_CURRENT_BINARY_DIR}/include/rawops_910c_q4_cube_kernels
+            ${CMAKE_BINARY_DIR}/include/rawops_910c_q4_cube_kernels
+            ${ASCEND_CANN_PACKAGE_PATH}/include
+            ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/include
+    )
+    target_link_libraries(rawops_910c_q4_cube_static PUBLIC rawops_910c_q4_cube_kernels)
+    target_compile_definitions(rawops_910c_q4_cube_static PRIVATE ${RAWOPS_SOC_DEFS})
+    target_compile_options(rawops_910c_q4_cube_static PRIVATE -O3 -fPIC)
+endif()
+
+if(RAWOPS_BUILD_QWEN4)
+    ascendc_library(rawops_qwen4_910c_kernels STATIC
+        src/raw_910c_qwen4_util.cpp
         src/qwen4_ascend_kernels.cpp
     )
     add_library(rawops_qwen4_910c SHARED
@@ -131,8 +154,10 @@ if(RAWOPS_BUILD_QWEN4)
             ${CMAKE_CURRENT_SOURCE_DIR}/../include
         PRIVATE
             ${CMAKE_CURRENT_BINARY_DIR}/include/rawops_910c_kernels
+            ${CMAKE_CURRENT_BINARY_DIR}/include/rawops_910c_q4_cube_kernels
             ${CMAKE_CURRENT_BINARY_DIR}/include/rawops_qwen4_910c_kernels
             ${CMAKE_BINARY_DIR}/include/rawops_910c_kernels
+            ${CMAKE_BINARY_DIR}/include/rawops_910c_q4_cube_kernels
             ${CMAKE_BINARY_DIR}/include/rawops_qwen4_910c_kernels
             ${ASCEND_CANN_PACKAGE_PATH}/include
             ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/include
@@ -143,6 +168,7 @@ if(RAWOPS_BUILD_QWEN4)
     )
     target_link_libraries(rawops_qwen4_910c PRIVATE
         rawops_910c_kernels
+        rawops_910c_q4_cube_kernels
         rawops_qwen4_910c_kernels
         ascendcl
         runtime

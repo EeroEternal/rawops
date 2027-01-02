@@ -214,6 +214,71 @@ int32_t rawops_910c_moe_w4a8(
     float swiglu_limit,
     int32_t max_aic,
     void* stream);
+
+// ABI v6: Standalone Cube-accelerated MIX_AIC_1_2 Qwen4 kernels (GDN prefill,
+// QSA Block-4 Indexer scoring, QSA Paged GQA & Sparse Attention) exported via
+// rawops_910c_q4_cube_static for zero-conflict embedding into external runtimes.
+// Callers supply an aligned L2-resident workspace (ws_bytes >= grid * 384/128/192 KiB).
+int32_t rawops_910c_gdn_prefill_cube(
+    const void* qkv_conv,
+    const void* qkvzba,
+    void* ssm_states,
+    const void* a_log,
+    const void* dt_bias,
+    void* y_raw,
+    const void* qsl_i32,
+    const void* req_slots_i32,
+    const void* positions_i32,
+    void* ws,
+    uint64_t ws_bytes,
+    int32_t num_seqs,
+    int32_t n_k,
+    int32_t n_v,
+    int32_t conv_dim,
+    int32_t proj_dim,
+    int32_t max_aic,
+    void* stream);
+
+int32_t rawops_910c_qsa_idx_score_cube(
+    const void* idx_q,
+    const void* idx_k_comp,
+    const void* block_table_i32,
+    const void* positions_i32,
+    const void* tok_to_seq_i32,
+    void* scores_f32,
+    void* ws,
+    uint64_t ws_bytes,
+    int32_t num_rows,
+    int32_t max_pages,
+    int32_t max_blks,
+    int32_t group_q,
+    int32_t max_aic,
+    void* stream);
+
+int32_t rawops_910c_qsa_paged_gqa_cube(
+    const void* q,
+    const void* gate,
+    const void* k_cache,
+    const void* v_cache,
+    const void* block_table_i32,
+    const void* positions_i32,
+    const void* tok_to_seq_i32,
+    const void* sparse_blks_i32,
+    void* part_o_f32,
+    void* part_m_f32,
+    void* part_l_f32,
+    void* out_bf16,
+    void* ws,
+    uint64_t ws_bytes,
+    int32_t num_rows,
+    int32_t Hq,
+    int32_t max_pages,
+    int32_t max_sparse_blks,
+    int32_t num_splits,
+    int32_t group_q,
+    float sm_scale,
+    int32_t max_aic,
+    void* stream);
 #ifdef __cplusplus
 }
 #endif
