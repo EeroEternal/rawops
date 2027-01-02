@@ -164,17 +164,18 @@ struct W4Case {
     int32_t T;
     int32_t H;
     int32_t I;
+    int32_t e_lo;
     int32_t E_loc;
     int32_t top_k;
     int32_t scale_planes;
     int32_t has_shared;
     float swiglu_limit;
-    int32_t mode;  // 0=EP2 uniform, 1=0 hits, 2=100% local (multi-sub), 3=alternating A/B reused scratch
+    int32_t mode;  // 0=EP2 uniform, 1=0 hits, 2=100% local (multi-sub), 3=alternating A/B reused scratch, 4=single hot expert
     int32_t ms;
 };
 
 bool run_w4_case(const W4Case& cs, const rawops_info_t& info, aclrtStream stream) {
-    const int32_t T = cs.T, H = cs.H, I = cs.I, E_loc = cs.E_loc, top_k = cs.top_k;
+    const int32_t T = cs.T, H = cs.H, I = cs.I, e_lo = cs.e_lo, E_loc = cs.E_loc, top_k = cs.top_k;
     const int32_t max_slots = cs.ms;
     std::mt19937 rng(4242u + T * 31u + H + cs.scale_planes * 7u);
     std::uniform_real_distribution<float> dist_x(-0.6f, 0.6f);
@@ -195,11 +196,12 @@ bool run_w4_case(const W4Case& cs, const rawops_info_t& info, aclrtStream stream
         float wsum = 0.0f;
         for (int32_t k = 0; k < top_k; ++k) {
             int32_t eid = 0;
-            if (cs.mode == 1) eid = E_loc + k;
-            else if (cs.mode == 2) eid = (t * 3 + k) % E_loc;
-            else eid = static_cast<int32_t>((t * 17 + k * 5 + (rng() & 63)) % (E_loc * 2));
+            if (cs.mode == 1) eid = e_lo + E_loc + k;
+            else if (cs.mode == 2) eid = e_lo + ((t * 3 + k) % E_loc);
+            else if (cs.mode == 4) eid = e_lo;  // single hot local expert across all T tokens
+            else eid = e_lo + static_cast<int32_t>((t * 17 + k * 5 + (rng() & 63)) % (E_loc * 2));
             h_ids[static_cast<size_t>(t) * top_k + k] = eid;
-            h_ids_pre[static_cast<size_t>(t) * top_k + k] = (eid + 1) % E_loc;
+            h_ids_pre[static_cast<size_t>(t) * top_k + k] = e_lo + ((eid - e_lo + 1 + E_loc) % E_loc);
             float w = 0.1f + 0.15f * k;
             h_tw[static_cast<size_t>(t) * top_k + k] = w;
             wsum += w;
@@ -249,12 +251,13 @@ bool run_w4_case(const W4Case& cs, const rawops_info_t& info, aclrtStream stream
 
     std::vector<float> out_ref;
     cpu_moe_w4a8_ref(h_x, h_ids, h_tw, h_sh, h_sg, w13_e, h_w13_sc, w2_e, h_w2_sc,
-                     T, H, I, 0, E_loc, top_k, cs.scale_planes, cs.has_shared, cs.swiglu_limit, out_ref);
+                     T, H, I, e_lo, E_loc, top_k, cs.scale_planes, cs.has_shared, cs.swiglu_limit, out_ref);
 
     void* d_x       = dalloc(h_x.size() * 2);
     void* d_sh      = dalloc(h_sh.size() * 2);
     void* d_sg      = dalloc(h_sg.size() * 2);
     void* d_ids     = dalloc(h_ids.size() * 4);
+    void* d_ids_pre = dalloc(h_ids_pre.size() * 4);
     void* d_tw      = dalloc(h_tw.size() * 4);
     void* d_w13     = dalloc(h_w13_nz.size());
     void* d_w13_sc  = dalloc(h_w13_sc.size() * 4);
@@ -276,6 +279,7 @@ bool run_w4_case(const W4Case& cs, const rawops_info_t& info, aclrtStream stream
     ACL_CHECK(aclrtMemcpy(d_sh, h_sh.size() * 2, h_sh.data(), h_sh.size() * 2, ACL_MEMCPY_HOST_TO_DEVICE));
     ACL_CHECK(aclrtMemcpy(d_sg, h_sg.size() * 2, h_sg.data(), h_sg.size() * 2, ACL_MEMCPY_HOST_TO_DEVICE));
     ACL_CHECK(aclrtMemcpy(d_ids, h_ids.size() * 4, h_ids.data(), h_ids.size() * 4, ACL_MEMCPY_HOST_TO_DEVICE));
+    ACL_CHECK(aclrtMemcpy(d_ids_pre, h_ids_pre.size() * 4, h_ids_pre.data(), h_ids_pre.size() * 4, ACL_MEMCPY_HOST_TO_DEVICE));
     ACL_CHECK(aclrtMemcpy(d_tw, h_tw.size() * 4, h_tw.data(), h_tw.size() * 4, ACL_MEMCPY_HOST_TO_DEVICE));
     ACL_CHECK(aclrtMemcpy(d_w13, h_w13_nz.size(), h_w13_nz.data(), h_w13_nz.size(), ACL_MEMCPY_HOST_TO_DEVICE));
     ACL_CHECK(aclrtMemcpy(d_w13_sc, h_w13_sc.size() * 4, h_w13_sc.data(), h_w13_sc.size() * 4, ACL_MEMCPY_HOST_TO_DEVICE));
@@ -293,16 +297,16 @@ bool run_w4_case(const W4Case& cs, const rawops_info_t& info, aclrtStream stream
     md.num_act = d_num_act; md.slot_eid = d_eid; md.slot_cnt = d_cnt; md.slot_xsc = d_xsc;
     md.tok_map = d_tmap; md.a13_zz = d_a13; md.c13_i32 = d_c13;
     md.a2_zz = d_a2; md.a2_sc = d_a2_sc; md.c2_i32 = d_c2; md.out = d_out;
-    md.T = T; md.H = H; md.I = I; md.e_lo = 0; md.E_loc = E_loc; md.top_k = top_k;
+    md.T = T; md.H = H; md.I = I; md.e_lo = e_lo; md.E_loc = E_loc; md.top_k = top_k;
     md.max_slots = max_slots; md.max_aic = static_cast<int32_t>(info.aic_cores);
     md.swiglu_limit = cs.swiglu_limit;
 
     int32_t rc = 0;
     if (cs.mode == 3) {
-        // Poison scratch with routing A first, then run routing B on same reused scratch (tests DCCI!)
-        ACL_CHECK(aclrtMemcpy(d_ids, h_ids_pre.size() * 4, h_ids_pre.data(), h_ids_pre.size() * 4, ACL_MEMCPY_HOST_TO_DEVICE));
+        // Poison scratch with routing A (distinct device buffer, no async race!), then run routing B on same reused scratch
+        md.topk_ids = d_ids_pre;
         rc = rawops_moe_w4a8(&md, stream);
-        ACL_CHECK(aclrtMemcpy(d_ids, h_ids.size() * 4, h_ids.data(), h_ids.size() * 4, ACL_MEMCPY_HOST_TO_DEVICE));
+        md.topk_ids = d_ids;
         if (rc == 0) rc = rawops_moe_w4a8(&md, stream);
     } else {
         rc = rawops_moe_w4a8(&md, stream);
@@ -310,7 +314,7 @@ bool run_w4_case(const W4Case& cs, const rawops_info_t& info, aclrtStream stream
     ACL_CHECK(aclrtSynchronizeStream(stream));
 
     bool ok = (rc == 0);
-    double dot = 0.0, n1 = 0.0, n2 = 0.0;
+    double dot = 0.0, n1 = 0.0, n2 = 0.0, err2 = 0.0;
     float max_abs = 0.0f, max_mag = 0.0f;
     int64_t nf = 0;
     if (ok) {
@@ -320,23 +324,34 @@ bool run_w4_case(const W4Case& cs, const rawops_info_t& info, aclrtStream stream
             float a = out_ref[i];
             float b = bf16_to_f32(h_out[i]);
             if (!std::isfinite(a) || !std::isfinite(b)) { nf++; continue; }
+            double d = static_cast<double>(a) - static_cast<double>(b);
             max_mag = std::max(max_mag, std::fabs(b));
             max_abs = std::max(max_abs, std::fabs(a - b));
+            err2 += d * d;
             dot += static_cast<double>(a) * static_cast<double>(b);
             n1 += static_cast<double>(a) * static_cast<double>(a);
             n2 += static_cast<double>(b) * static_cast<double>(b);
         }
-        double cos = (n1 > 0 && n2 > 0) ? (dot / (std::sqrt(n1) * std::sqrt(n2))) : 1.0;
-        bool expect_nz = (cs.has_shared != 0 || cs.mode != 1);
-        if (nf > 0 || cos < 0.9995 || (expect_nz && max_mag < 1e-5f)) ok = false;
-        std::printf("[%-24s] T=%2d H=%4d I=%4d sp=%d lim=%.1f ms=%3d rc=%d cos=%.6f max_abs=%.4f mag=%.2f %s\n",
-                    cs.name, T, H, I, cs.scale_planes, cs.swiglu_limit, max_slots, rc, cos, max_abs, max_mag,
+        double cos = 0.0;
+        double rel_l2 = 0.0;
+        if (n1 == 0.0) {
+            cos = (n2 == 0.0) ? 1.0 : 0.0;
+            rel_l2 = (n2 == 0.0) ? 0.0 : 1.0;
+            if (max_abs > 0.0f || n2 > 0.0) ok = false;
+        } else {
+            cos = (n2 > 0.0) ? (dot / (std::sqrt(n1) * std::sqrt(n2))) : 0.0;
+            rel_l2 = std::sqrt(err2 / n1);
+            if (cos < 0.9995 || rel_l2 > 0.03 || max_mag < 1e-5f) ok = false;
+        }
+        if (nf > 0) ok = false;
+        std::printf("[%-24s] T=%3d H=%4d I=%4d elo=%2d sp=%d lim=%.1f ms=%3d rc=%d cos=%.6f relL2=%.5f max_abs=%.4f mag=%.2f %s\n",
+                    cs.name, T, H, I, e_lo, cs.scale_planes, cs.swiglu_limit, max_slots, rc, cos, rel_l2, max_abs, max_mag,
                     ok ? "PASS" : "FAIL");
     } else {
         std::printf("[%-24s] FAIL rc=%d\n", cs.name, rc);
     }
 
-    aclrtFree(d_x); aclrtFree(d_sh); aclrtFree(d_sg); aclrtFree(d_ids); aclrtFree(d_tw);
+    aclrtFree(d_x); aclrtFree(d_sh); aclrtFree(d_sg); aclrtFree(d_ids); aclrtFree(d_ids_pre); aclrtFree(d_tw);
     aclrtFree(d_w13); aclrtFree(d_w13_sc); aclrtFree(d_w2); aclrtFree(d_w2_sc);
     aclrtFree(d_num_act); aclrtFree(d_eid); aclrtFree(d_cnt); aclrtFree(d_xsc); aclrtFree(d_tmap);
     aclrtFree(d_a13); aclrtFree(d_c13); aclrtFree(d_a2); aclrtFree(d_a2_sc); aclrtFree(d_c2);
@@ -344,22 +359,29 @@ bool run_w4_case(const W4Case& cs, const rawops_info_t& info, aclrtStream stream
     return ok;
 }
 
-void bench_w4_vs_w8_qwen38(const rawops_info_t& info, aclrtStream stream) {
+bool bench_w4_vs_w8_qwen38(const rawops_info_t& info, aclrtStream stream) {
     constexpr int32_t H = 2560, I = 512, E_loc = 64, top_k = 10, MS = 256;
     std::mt19937 rng(777u);
     std::vector<int32_t> Ts = {1, 4, 8, 32, 64};
+
+    const size_t w13_w8_bytes = static_cast<size_t>(E_loc) * 2 * I * H;
+    const size_t w2_w8_bytes  = static_cast<size_t>(E_loc) * H * I;
+    const size_t w13_w4_bytes = w13_w8_bytes / 2;
+    const size_t w2_w4_bytes  = w2_w8_bytes / 2;
+    const size_t w13_sc_cnt   = static_cast<size_t>(E_loc) * 2 * I;
+    const size_t w2_sc_cnt    = static_cast<size_t>(E_loc) * H;
 
     void* d_x       = dalloc(64 * H * 2);
     void* d_sh      = dalloc(64 * H * 2);
     void* d_sg      = dalloc(64 * 2);
     void* d_ids     = dalloc(64 * top_k * 4);
     void* d_tw      = dalloc(64 * top_k * 4);
-    void* d_w13_w8  = dalloc(static_cast<size_t>(E_loc) * 2 * I * H);
-    void* d_w2_w8   = dalloc(static_cast<size_t>(E_loc) * H * I);
-    void* d_w13_w4  = dalloc(static_cast<size_t>(E_loc) * 2 * I * H / 2);
-    void* d_w2_w4   = dalloc(static_cast<size_t>(E_loc) * H * I / 2);
-    void* d_w13_sc  = dalloc(static_cast<size_t>(E_loc) * 2 * I * 4);
-    void* d_w2_sc   = dalloc(static_cast<size_t>(E_loc) * H * 4);
+    void* d_w13_w8  = dalloc(w13_w8_bytes);
+    void* d_w2_w8   = dalloc(w2_w8_bytes);
+    void* d_w13_w4  = dalloc(w13_w4_bytes);
+    void* d_w2_w4   = dalloc(w2_w4_bytes);
+    void* d_w13_sc  = dalloc(w13_sc_cnt * 4);
+    void* d_w2_sc   = dalloc(w2_sc_cnt * 4);
     void* d_num_act = dalloc(256);
     void* d_eid     = dalloc(MS * 2 * 4);
     void* d_cnt     = dalloc(MS * 4);
@@ -372,43 +394,66 @@ void bench_w4_vs_w8_qwen38(const rawops_info_t& info, aclrtStream stream) {
     void* d_c2      = dalloc(static_cast<size_t>(MS) * 16 * H * 4);
     void* d_out     = dalloc(64 * H * 2);
 
+    // Deterministic finite initialization for all inputs, weights, and scales
+    std::uniform_real_distribution<float> dist_x(-0.5f, 0.5f);
+    std::vector<uint16_t> h_x(64 * H), h_sh(64 * H), h_sg(64, f32_to_bf16(0.5f));
+    for (auto& v : h_x)  v = f32_to_bf16(dist_x(rng));
+    for (auto& v : h_sh) v = f32_to_bf16(dist_x(rng) * 0.3f);
+    std::vector<int8_t> h_w8(w13_w8_bytes);
+    for (size_t i = 0; i < h_w8.size(); ++i) h_w8[i] = static_cast<int8_t>((static_cast<int>(i * 37u + 11u) % 15) - 7);
+    std::vector<float> h_s13(w13_sc_cnt, 0.01f), h_s2(w2_sc_cnt, 0.01f);
     std::vector<int32_t> h_ids(64 * top_k);
     std::vector<float> h_tw(64 * top_k, 0.1f);
     for (int32_t t = 0; t < 64; ++t)
         for (int32_t k = 0; k < top_k; ++k)
             h_ids[t * top_k + k] = static_cast<int32_t>((t * 131 + k * 53 + (rng() & 511)) % (E_loc * 8));
+
+    ACL_CHECK(aclrtMemcpy(d_x, h_x.size() * 2, h_x.data(), h_x.size() * 2, ACL_MEMCPY_HOST_TO_DEVICE));
+    ACL_CHECK(aclrtMemcpy(d_sh, h_sh.size() * 2, h_sh.data(), h_sh.size() * 2, ACL_MEMCPY_HOST_TO_DEVICE));
+    ACL_CHECK(aclrtMemcpy(d_sg, h_sg.size() * 2, h_sg.data(), h_sg.size() * 2, ACL_MEMCPY_HOST_TO_DEVICE));
+    ACL_CHECK(aclrtMemcpy(d_w13_w8, w13_w8_bytes, h_w8.data(), w13_w8_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+    ACL_CHECK(aclrtMemcpy(d_w2_w8, w2_w8_bytes, h_w8.data(), w2_w8_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+    ACL_CHECK(aclrtMemcpy(d_w13_w4, w13_w4_bytes, h_w8.data(), w13_w4_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+    ACL_CHECK(aclrtMemcpy(d_w2_w4, w2_w4_bytes, h_w8.data(), w2_w4_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+    ACL_CHECK(aclrtMemcpy(d_w13_sc, w13_sc_cnt * 4, h_s13.data(), w13_sc_cnt * 4, ACL_MEMCPY_HOST_TO_DEVICE));
+    ACL_CHECK(aclrtMemcpy(d_w2_sc, w2_sc_cnt * 4, h_s2.data(), w2_sc_cnt * 4, ACL_MEMCPY_HOST_TO_DEVICE));
     ACL_CHECK(aclrtMemcpy(d_ids, h_ids.size() * 4, h_ids.data(), h_ids.size() * 4, ACL_MEMCPY_HOST_TO_DEVICE));
     ACL_CHECK(aclrtMemcpy(d_tw, h_tw.size() * 4, h_tw.data(), h_tw.size() * 4, ACL_MEMCPY_HOST_TO_DEVICE));
 
+    bool ok = true;
     std::printf("\n--- Qwen3.8 MoE Microbenchmark (H=2560, I=512, E_loc=64, top_k=10, EP8): W8A8 vs W4A8 ---\n");
     for (int32_t T : Ts) {
-        for (int w = 0; w < 5; ++w) {
-            rawops_910c_moe_w8a8(d_x, d_ids, d_tw, d_sh, d_sg, d_w13_w8, d_w13_sc, d_w2_w8, d_w2_sc,
+        for (int w = 0; w < 5 && ok; ++w) {
+            if (rawops_910c_moe_w8a8(d_x, d_ids, d_tw, d_sh, d_sg, d_w13_w8, d_w13_sc, d_w2_w8, d_w2_sc,
                 d_num_act, d_eid, d_cnt, d_xsc, d_tmap, d_a13, d_c13, d_a2, d_a2_sc, d_c2, d_out,
-                T, H, I, 0, E_loc, top_k, MS, 1, static_cast<int32_t>(info.aic_cores), stream);
-            rawops_910c_moe_w4a8(d_x, d_ids, d_tw, d_sh, d_sg, d_w13_w4, d_w13_sc, d_w2_w4, d_w2_sc,
+                T, H, I, 0, E_loc, top_k, MS, 1, static_cast<int32_t>(info.aic_cores), stream) != 0) ok = false;
+            if (rawops_910c_moe_w4a8(d_x, d_ids, d_tw, d_sh, d_sg, d_w13_w4, d_w13_sc, d_w2_w4, d_w2_sc,
                 d_num_act, d_eid, d_cnt, d_xsc, d_tmap, d_a13, d_c13, d_a2, d_a2_sc, d_c2, d_out,
-                T, H, I, 0, E_loc, top_k, MS, 1, 1, 0.0f, static_cast<int32_t>(info.aic_cores), stream);
+                T, H, I, 0, E_loc, top_k, MS, 1, 1, 0.0f, static_cast<int32_t>(info.aic_cores), stream) != 0) ok = false;
         }
         ACL_CHECK(aclrtSynchronizeStream(stream));
+        if (!ok) { std::fprintf(stderr, "bench warmup failed at T=%d\n", T); break; }
         constexpr int ITERS = 40;
         auto t0 = std::chrono::steady_clock::now();
-        for (int it = 0; it < ITERS; ++it)
-            rawops_910c_moe_w8a8(d_x, d_ids, d_tw, d_sh, d_sg, d_w13_w8, d_w13_sc, d_w2_w8, d_w2_sc,
+        for (int it = 0; it < ITERS; ++it) {
+            if (rawops_910c_moe_w8a8(d_x, d_ids, d_tw, d_sh, d_sg, d_w13_w8, d_w13_sc, d_w2_w8, d_w2_sc,
                 d_num_act, d_eid, d_cnt, d_xsc, d_tmap, d_a13, d_c13, d_a2, d_a2_sc, d_c2, d_out,
-                T, H, I, 0, E_loc, top_k, MS, 1, static_cast<int32_t>(info.aic_cores), stream);
+                T, H, I, 0, E_loc, top_k, MS, 1, static_cast<int32_t>(info.aic_cores), stream) != 0) { ok = false; break; }
+        }
         ACL_CHECK(aclrtSynchronizeStream(stream));
         auto t1 = std::chrono::steady_clock::now();
         double w8_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / ITERS;
 
         auto t2 = std::chrono::steady_clock::now();
-        for (int it = 0; it < ITERS; ++it)
-            rawops_910c_moe_w4a8(d_x, d_ids, d_tw, d_sh, d_sg, d_w13_w4, d_w13_sc, d_w2_w4, d_w2_sc,
+        for (int it = 0; it < ITERS && ok; ++it) {
+            if (rawops_910c_moe_w4a8(d_x, d_ids, d_tw, d_sh, d_sg, d_w13_w4, d_w13_sc, d_w2_w4, d_w2_sc,
                 d_num_act, d_eid, d_cnt, d_xsc, d_tmap, d_a13, d_c13, d_a2, d_a2_sc, d_c2, d_out,
-                T, H, I, 0, E_loc, top_k, MS, 1, 1, 0.0f, static_cast<int32_t>(info.aic_cores), stream);
+                T, H, I, 0, E_loc, top_k, MS, 1, 1, 0.0f, static_cast<int32_t>(info.aic_cores), stream) != 0) { ok = false; break; }
+        }
         ACL_CHECK(aclrtSynchronizeStream(stream));
         auto t3 = std::chrono::steady_clock::now();
         double w4_us = std::chrono::duration<double, std::micro>(t3 - t2).count() / ITERS;
+        if (!ok) { std::fprintf(stderr, "bench timed run failed at T=%d\n", T); break; }
 
         std::printf("  T=%2d : W8A8=%7.1f us -> W4A8=%7.1f us (%.2fx)\n", T, w8_us, w4_us, w8_us / w4_us);
     }
@@ -418,6 +463,7 @@ void bench_w4_vs_w8_qwen38(const rawops_info_t& info, aclrtStream stream) {
     aclrtFree(d_w13_sc); aclrtFree(d_w2_sc); aclrtFree(d_num_act); aclrtFree(d_eid);
     aclrtFree(d_cnt); aclrtFree(d_xsc); aclrtFree(d_tmap); aclrtFree(d_a13); aclrtFree(d_c13);
     aclrtFree(d_a2); aclrtFree(d_a2_sc); aclrtFree(d_c2); aclrtFree(d_out);
+    return ok;
 }
 
 }  // namespace
@@ -460,17 +506,19 @@ int main() {
     }
 
     bool ok = true;
-    ok &= run_w4_case({"qwen38_T1_sp1_sh",    1, 2560,  512, 16, 10, 1, 1, 0.0f, 0, 256}, info, stream);
-    ok &= run_w4_case({"qwen38_T8_sp1_sh",    8, 2560,  512, 16, 10, 1, 1, 0.0f, 0, 264}, info, stream);
-    ok &= run_w4_case({"qwen38_T16_sp2_sh",  16, 2560,  512, 16, 10, 2, 1, 0.0f, 0, 256}, info, stream);
-    ok &= run_w4_case({"qwen38_T32_100loc",  32, 2560,  512, 16, 10, 1, 1, 0.0f, 2, 256}, info, stream);
-    ok &= run_w4_case({"qwen38_T8_alt_ms264", 8, 2560,  512, 16, 10, 2, 1, 0.0f, 3, 264}, info, stream);
-    ok &= run_w4_case({"qwen38_T8_0hits",     8, 2560,  512, 16, 10, 1, 1, 0.0f, 1, 256}, info, stream);
-    ok &= run_w4_case({"dsv41_T1_sp2_lim7",   1, 5120, 2304,  8,  6, 2, 0, 7.0f, 0, 256}, info, stream);
-    ok &= run_w4_case({"dsv41_T8_sp2_lim7",   8, 5120, 2304,  8,  6, 2, 0, 7.0f, 0, 264}, info, stream);
-    ok &= run_w4_case({"dsv41_T16_alt_ms264",16, 5120, 2304,  8,  6, 2, 0, 7.0f, 3, 264}, info, stream);
+    ok &= run_w4_case({"qwen38_T1_sp1_sh",     1, 2560,  512,  0, 16, 10, 1, 1, 0.0f, 0, 256}, info, stream);
+    ok &= run_w4_case({"qwen38_T8_sp1_sh",     8, 2560,  512,  0, 16, 10, 1, 1, 0.0f, 0, 264}, info, stream);
+    ok &= run_w4_case({"qwen38_T16_sp2_sh",   16, 2560,  512,  0, 16, 10, 2, 1, 0.0f, 0, 256}, info, stream);
+    ok &= run_w4_case({"qwen38_T32_100loc",   32, 2560,  512,  0, 16, 10, 1, 1, 0.0f, 2, 256}, info, stream);
+    ok &= run_w4_case({"qwen38_T8_alt_ms264",  8, 2560,  512,  0, 16, 10, 2, 1, 0.0f, 3, 264}, info, stream);
+    ok &= run_w4_case({"qwen38_T8_0hits_sh",   8, 2560,  512,  0, 16, 10, 1, 1, 0.0f, 1, 256}, info, stream);
+    ok &= run_w4_case({"qwen38_T8_0hits_nosh", 8, 2560,  512,  0, 16, 10, 1, 0, 0.0f, 1, 256}, info, stream);
+    ok &= run_w4_case({"hot_T128_e1_elo16",  128,  256,  256, 16, 16,  1, 2, 0, 7.0f, 4, 256}, info, stream);
+    ok &= run_w4_case({"dsv41_T1_sp2_lim7",    1, 5120, 2304,  0,  8,  6, 2, 0, 7.0f, 0, 256}, info, stream);
+    ok &= run_w4_case({"dsv41_T8_sp2_lim7",    8, 5120, 2304,  0,  8,  6, 2, 0, 7.0f, 0, 264}, info, stream);
+    ok &= run_w4_case({"dsv41_T16_alt_ms264", 16, 5120, 2304,  0,  8,  6, 2, 0, 7.0f, 3, 264}, info, stream);
 
-    if (ok) bench_w4_vs_w8_qwen38(info, stream);
+    if (ok) ok &= bench_w4_vs_w8_qwen38(info, stream);
 
     ACL_CHECK(aclrtDestroyStream(stream));
     ACL_CHECK(aclrtResetDevice(0));
