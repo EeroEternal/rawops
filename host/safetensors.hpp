@@ -360,7 +360,7 @@ public:
         }
         uint64_t hdr_len = 0;
         std::memcpy(&hdr_len, p, sizeof(hdr_len));
-        if (8 + hdr_len > fsz) {
+        if (hdr_len > fsz - 8) {
             ::munmap(p, fsz);
             ::close(fd);
             return nullptr;
@@ -390,8 +390,13 @@ public:
                 for (const auto& d : sh->arr) tm.shape.push_back(d.as_i64());
             }
             if (const JsonVal* of = kv.second.get("data_offsets"); of && of->arr.size() == 2) {
-                tm.begin = static_cast<uint64_t>(of->arr[0].as_i64());
-                tm.end   = static_cast<uint64_t>(of->arr[1].as_i64());
+                int64_t b = of->arr[0].as_i64(-1);
+                int64_t e = of->arr[1].as_i64(-1);
+                if (b < 0 || e < b) continue;
+                tm.begin = static_cast<uint64_t>(b);
+                tm.end   = static_cast<uint64_t>(e);
+            } else {
+                continue;
             }
             ms.tensors.emplace(kv.first, std::move(tm));
         }
@@ -414,6 +419,15 @@ public:
             return false;
         }
         meta = tit->second;
+        uint64_t avail = static_cast<uint64_t>(ms->file_size - ms->data_base);
+        if (meta.begin > meta.end || meta.end > avail) {
+            std::fprintf(stderr, "[safetensors] truncated shard %s for key %s (offsets [%llu,%llu] > avail %llu)\n",
+                         it->second.c_str(), key.c_str(),
+                         static_cast<unsigned long long>(meta.begin),
+                         static_cast<unsigned long long>(meta.end),
+                         static_cast<unsigned long long>(avail));
+            return false;
+        }
         data_ptr = ms->addr + ms->data_base + meta.begin;
         return true;
     }

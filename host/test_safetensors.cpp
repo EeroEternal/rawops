@@ -164,10 +164,35 @@ int main() {
     CHECK(!repo.read_f32_per_row_slice("nan_sc.weight_scale", 2, 0, 2, vf), "per_row NaN scale rejected");
 
     repo.close_all();
+
+    // 8. Truncated physical shard file (valid header offsets [0, 8], only 4 payload bytes on disk)
+    {
+        std::string thdr = "{\"eof_trunc.weight\":{\"dtype\":\"I8\",\"shape\":[2,4],\"data_offsets\":[0,8]}}";
+        std::ofstream tsf(dir + "/trunc_eof.safetensors", std::ios::binary);
+        CHECK(static_cast<bool>(tsf), "open trunc_eof.safetensors");
+        uint64_t thlen = static_cast<uint64_t>(thdr.size());
+        tsf.write(reinterpret_cast<const char*>(&thlen), 8);
+        tsf.write(thdr.data(), static_cast<std::streamsize>(thdr.size()));
+        int8_t partial[4] = {1, 2, 3, 4};
+        tsf.write(reinterpret_cast<const char*>(partial), 4);
+        tsf.close();
+
+        std::ofstream tidx(dir + "/quant_model_weights.safetensors.index.json");
+        CHECK(static_cast<bool>(tidx), "overwrite index for trunc_eof");
+        tidx << "{\"weight_map\":{\"eof_trunc.weight\":\"trunc_eof.safetensors\"}}";
+        tidx.close();
+
+        st_loader::SafetensorsRepo trepo;
+        CHECK(trepo.open(dir), "open trunc_eof repo");
+        CHECK(!trepo.read_i8_2d("eof_trunc.weight", 2, 4, vi8), "truncated file EOF rejected");
+        trepo.close_all();
+        ::unlink((dir + "/trunc_eof.safetensors").c_str());
+    }
+
     ::unlink((dir + "/shard0.safetensors").c_str());
     ::unlink((dir + "/quant_model_weights.safetensors.index.json").c_str());
     ::rmdir(dir.c_str());
 
-    std::printf("host/test_safetensors: ALL 22 CHECKS PASS\n");
+    std::printf("host/test_safetensors: ALL 23 CHECKS PASS\n");
     return 0;
 }
