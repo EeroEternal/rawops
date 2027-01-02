@@ -215,10 +215,19 @@ int32_t rawops_910c_moe_w4a8(
     int32_t max_aic,
     void* stream);
 
-// ABI v6: Standalone Cube-accelerated MIX_AIC_1_2 Qwen4 kernels (GDN prefill,
-// QSA Block-4 Indexer scoring, QSA Paged GQA & Sparse Attention) exported via
-// rawops_910c_q4_cube_static for zero-conflict embedding into external runtimes.
-// Callers supply an aligned L2-resident workspace (ws_bytes >= grid * 384/128/192 KiB).
+// Standalone Cube-accelerated MIX_AIC_1_2 Qwen4 kernels (GDN prefill, QSA Block-4 Indexer
+// scoring, QSA Paged GQA & Sparse Attention) exported via rawops_910c_q4_cube_static
+// (ABI v5 extension) for zero-conflict embedding into external runtimes.
+//
+// Common caller contract:
+//   - ws must be 64-byte aligned device memory; safe upper bound across all 3 ops is
+//     max_aic * 384 KiB (9 MiB for 24 AIC on 910C, 7.5 MiB for 20 AIC on 910B4).
+//   - Returns 0 on success, -1 on invalid arguments or launch error, -2 if ws_bytes is
+//     smaller than grid * per_aic_ws (384 KiB GDN / 128 KiB Indexer / 192 KiB QSA).
+//
+// 1) GDN chunkwise WY prefill:
+//   - Updates ssm_states in-place and writes FP32 y_raw [num_rows, n_v, 128].
+//   - Caller runs its own gated RMSNorm epilogue on y_raw -> out_bf16.
 int32_t rawops_910c_gdn_prefill_cube(
     const void* qkv_conv,
     const void* qkvzba,
@@ -239,6 +248,9 @@ int32_t rawops_910c_gdn_prefill_cube(
     int32_t max_aic,
     void* stream);
 
+// 2) QSA Block-4 sparse indexer scoring:
+//   - Writes FP32 scores_f32 [num_rows, max_blks] (masked blocks = -1e30f).
+//   - Does NOT perform top-k selection; caller runs its own top-k kernel on scores_f32.
 int32_t rawops_910c_qsa_idx_score_cube(
     const void* idx_q,
     const void* idx_k_comp,
@@ -255,6 +267,14 @@ int32_t rawops_910c_qsa_idx_score_cube(
     int32_t max_aic,
     void* stream);
 
+// 3) QSA Paged GQA & Block-4 Sparse Attention (head_dim = 256):
+//   - num_splits == 1: writes final gated BF16 out_bf16 [num_rows, Hq, 256] directly
+//     (part_o_f32/part_m_f32/part_l_f32 may be NULL).
+//   - num_splits > 1: writes split partials only:
+//       part_o_f32 [num_rows, num_splits, Hq, 256],
+//       part_m_f32 [num_rows, num_splits, Hq],
+//       part_l_f32 [num_rows, num_splits, Hq];
+//     caller must invoke its own split-K reduce + sigmoid gate epilogue -> out_bf16.
 int32_t rawops_910c_qsa_paged_gqa_cube(
     const void* q,
     const void* gate,
