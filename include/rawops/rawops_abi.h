@@ -30,6 +30,7 @@ enum rawops_cap_flags_t {
     RAWOPS_CAP_MOE_W8A8          = (1u << 4),
     RAWOPS_CAP_P2P_AR_HC_RMSNORM = (1u << 5),
     RAWOPS_CAP_MOE_W8A8_PREFILL  = (1u << 6),
+    RAWOPS_CAP_MOE_W4A8          = (1u << 7),
 };
 
 #define RAWOPS_P2P_FLAG_SLOT_BYTES   2048ull
@@ -54,7 +55,8 @@ enum rawops_gemm_flags_t {
 };
 
 enum rawops_moe_flags_t {
-    RAWOPS_MOE_HAS_SHARED = (1u << 0),
+    RAWOPS_MOE_HAS_SHARED      = (1u << 0),
+    RAWOPS_MOE_W4A8_SCALE_BIAS = (1u << 1),  // w13_sc/w2_sc have 2 planes: [scale, 8*scale*sum(W)] (ModelSlim)
 };
 
 enum rawops_hc_down_flags_t {
@@ -148,6 +150,41 @@ typedef struct rawops_moe_w8a8_desc_t {
     int32_t     max_aic;
 } rawops_moe_w8a8_desc_t;
 
+typedef struct rawops_moe_w4a8_desc_t {
+    uint32_t    struct_size;
+    uint32_t    flags;          // bit0=RAWOPS_MOE_HAS_SHARED, bit1=RAWOPS_MOE_W4A8_SCALE_BIAS (scale_planes=2)
+    const void* x;              // [T, H] BF16
+    const void* topk_ids;       // [T, top_k] int32
+    const void* topk_w;         // [T, top_k] f32
+    const void* shared_partial; // [T, H] BF16 (optional)
+    const void* shared_gate;    // [T] BF16 (optional)
+    const void* w13_nz;         // [E_loc, (2*I)/256, H/256, 16, 4, 16, 32] int8 (packed INT4)
+    const void* w13_sc;         // [E_loc, scale_planes, 2*I] f32
+    const void* w2_nz;          // [E_loc, H/256, I/256, 16, 4, 16, 32] int8 (packed INT4)
+    const void* w2_sc;          // [E_loc, scale_planes, H] f32
+    void*       num_act;        // [8] int32
+    void*       slot_eid;       // [2 * max_slots] int32
+    void*       slot_cnt;       // [max_slots] int32
+    void*       slot_xsc;       // [max_slots * 8] f32
+    void*       tok_map;        // [T, 16] int32
+    void*       a13_zz;         // [max_slots, 16 * (H / 2)] int8 (packed hi/lo INT4)
+    void*       c13_i32;        // [max_slots, 2*I, 16] int32
+    void*       a2_zz;          // [max_slots, 16 * (I / 2)] int8 (packed hi/lo INT4)
+    void*       a2_sc;          // [max_slots * 8] f32
+    void*       c2_i32;         // [max_slots, H, 16] int32
+    void*       out;            // [T, H] BF16
+    int32_t     T;
+    int32_t     H;
+    int32_t     I;
+    int32_t     e_lo;
+    int32_t     E_loc;
+    int32_t     top_k;
+    int32_t     max_slots;
+    int32_t     max_aic;
+    float       swiglu_limit;   // <= 0 unclamped (Qwen3.8), > 0 clamped gate<=limit, |up|<=limit (DeepSeek-V4.1)
+    int32_t     reserved;
+} rawops_moe_w4a8_desc_t;
+
 typedef struct rawops_p2p_ar_hc_rmsnorm_desc_t {
     uint32_t    struct_size;
     uint32_t    flags;          // bit0=do_rmsnorm
@@ -180,6 +217,13 @@ typedef struct rawops_p2p_ar_hc_rmsnorm_desc_t {
 //     * Both paths: max_aic >= 0 (0 defaults to target build's AIC core count, clamped to it;
 //       query rawops_get_info().aic_cores); when RAWOPS_MOE_HAS_SHARED is set, both shared_partial
 //       and shared_gate must be non-null.
+//   - rawops_moe_w4a8: 1 <= T <= 128, 1 <= top_k <= 16, 1 <= E_loc <= 128,
+//     H % 256 == 0 (H <= 5120), I % 256 == 0 (I <= 2560),
+//     256 <= max_slots <= 1024, (max_slots & 7) == 0,
+//     max_slots >= min(T * top_k, E_loc + (T * top_k - 1) / 8);
+//     num_act [8], slot_eid [2 * max_slots], slot_cnt [max_slots], slot_xsc [max_slots * 8],
+//     tok_map [T, 16], a13_zz [max_slots, 16*(H/2)], a2_zz [max_slots, 16*(I/2)], a2_sc [max_slots * 8];
+//     flags bit0=RAWOPS_MOE_HAS_SHARED, bit1=RAWOPS_MOE_W4A8_SCALE_BIAS (scale_planes=2).
 //   - rawops_p2p_ar_hc_rmsnorm: when world_size > 1, world_size * T * H * 2 <= 8 MiB (P2P slot);
 //     T <= INT32_MAX / 4, H <= 4096, (H % 64) == 0.
 // Unified C-ABI v5 entry points (all <= 2 pointer args, ftlc -fdlopen compatible)
@@ -188,6 +232,7 @@ int32_t rawops_probe(const rawops_probe_desc_t* desc, void* stream);
 int32_t rawops_gemm_bf16(const rawops_gemm_bf16_desc_t* desc, void* stream);
 int32_t rawops_hc_down_act(const rawops_hc_down_desc_t* desc, void* stream);
 int32_t rawops_moe_w8a8(const rawops_moe_w8a8_desc_t* desc, void* stream);
+int32_t rawops_moe_w4a8(const rawops_moe_w4a8_desc_t* desc, void* stream);
 int32_t rawops_p2p_ar_hc_rmsnorm(const rawops_p2p_ar_hc_rmsnorm_desc_t* desc, void* stream);
 
 #ifdef __cplusplus
