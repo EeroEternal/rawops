@@ -270,6 +270,74 @@ extern "C" __global__ __aicore__ void raw_910c_q4_quant_pack_w8a8_nz(
 }
 
 // ============================================================================
+// 2b. Pre-quantized [E, N, K] INT8 -> zZ fractal [E, N/256, K/KT, 4, 4, KT/32, 16, 32]
+//     (ModelSlim W8A8_DYNAMIC direct load — zero re-quantization loss, 2x smaller H2D)
+// ============================================================================
+extern "C" __global__ __aicore__ void raw_910c_q4_pack_i8_nz(
+    GM_ADDR src_i8_gm,
+    GM_ADDR dst_nz_i8_gm,
+    int32_t E,
+    int32_t N,
+    int32_t K)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    int32_t bid = static_cast<int32_t>(AscendC::GetBlockIdx());
+    int32_t nblocks = static_cast<int32_t>(AscendC::GetBlockNum());
+    if (E <= 0 || N <= 0 || K <= 0 || (N & 255) != 0 || (K & 127) != 0 || K > 4096) return;
+
+    const int32_t KT = ((K & 255) == 0) ? 256 : 128;
+    const int32_t k_tiles = K / KT;
+    const int32_t k1_num = KT >> 5;
+    const int32_t n256 = N >> 8;
+    const int32_t n16 = N >> 4;
+    const int32_t total_tasks = E * n16;
+    if (bid >= total_tasks) return;
+
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
+    pipe.InitBuffer(ub, 96 * 1024);
+
+    uint32_t off = 0;
+    auto qI8 = q4u_ub_alloc<int8_t>(ub, 16 * K, off);  // <= 64 KB
+
+    AscendC::GlobalTensor<int8_t> srcG, dstG;
+    srcG.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(src_i8_gm));
+    dstG.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(dst_nz_i8_gm));
+
+    AscendC::DataCopyParams cpPack;
+    cpPack.blockCount = 16;
+    cpPack.blockLen = 1;  // 32 bytes (32 int8)
+    cpPack.srcStride = static_cast<uint16_t>((K >> 5) - 1);
+    cpPack.dstStride = 0;
+
+    for (int32_t task = bid; task < total_tasks; task += nblocks) {
+        int32_t e = task / n16;
+        int32_t nb16 = task % n16;
+        int32_t n0 = nb16 * 16;
+        int64_t row_base = static_cast<int64_t>(e) * N + n0;
+
+        AscendC::DataCopy(qI8, srcG[row_base * K], 16 * K);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+
+        int32_t nt256 = nb16 >> 4;
+        int32_t sub   = (nb16 >> 2) & 3;
+        int32_t m1    = nb16 & 3;
+        for (int32_t kt = 0; kt < k_tiles; ++kt) {
+            int64_t tile_base =
+                ((((static_cast<int64_t>(e) * n256 + nt256) * k_tiles + kt) * 4 + sub) * 4 + m1) * k1_num;
+            for (int32_t k1 = 0; k1 < k1_num; ++k1) {
+                int32_t src_col = kt * KT + k1 * 32;
+                int64_t dst_off = (tile_base + k1) * 512;
+                AscendC::DataCopy(dstG[dst_off], qI8[src_col], cpPack);
+            }
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+    }
+}
+
+// ============================================================================
 // 3. Embed Lookup + 4-Stream HC Expand: tokens_i64[T] -> hyper[T, 4, H] BF16
 // ============================================================================
 extern "C" __global__ __aicore__ void raw_910c_q4_embed_hc_expand(

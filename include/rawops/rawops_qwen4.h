@@ -25,6 +25,11 @@ typedef struct rawops_q4_nd_to_nz_desc_t {
     int32_t     max_aiv;
 } rawops_q4_nd_to_nz_desc_t;
 
+// Flag for rawops_q4_quant_pack_w8a8_desc_t: src_bf16 holds pre-quantized [E, N, K] INT8
+// weights (e.g. ModelSlim W8A8_DYNAMIC) to pack directly into zZ fractal without re-quantizing
+// (dst_sc_f32 is ignored and may be NULL).
+#define RAWOPS_Q4_PACK_PREQUANT_I8 (1u << 0)
+
 // 2. Weight prep: [E, N, K] BF16 -> per-row symmetric INT8 zZ fractal [E, N/256, K/KT, 4, 4, KT/32, 16, 32] + [E, N] FP32 scale
 typedef struct rawops_q4_quant_pack_w8a8_desc_t {
     uint32_t    struct_size;

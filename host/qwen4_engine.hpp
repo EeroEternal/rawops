@@ -987,13 +987,117 @@ public:
         if (!repo.read_bf16_col_slice(prefix + "shared_expert.down_proj.weight", sh_lo, sh_inter_local, w_sh_dn, sh_dn_rows)) std::exit(2);
         m.w_shared_down_nz = upload_bf16_as_nz(w_sh_dn.data(), static_cast<int32_t>(sh_dn_rows), sh_inter_local, 1);
 
-        // Local experts [e_lo, e_lo + e_per_rank) -> direct mmap H2D -> NPU W8A8 quant+pack!
+        // Local experts [e_lo, e_lo + e_per_rank) -> direct mmap H2D -> NPU W8A8 pack!
+        std::string fused_gu = prefix + "experts.gate_up_proj";
+        std::string fused_dn = prefix + "experts.down_proj";
+        std::string probe_e0 = prefix + "experts." + std::to_string(e_lo) + ".gate_proj.weight";
+        const bool is_prequant_w8a8 =
+            !repo.has(fused_gu) && repo.has(probe_e0) && repo.has(probe_e0 + "_scale") &&
+            repo.dtype_of(probe_e0) == "I8";
+
+        if (is_prequant_w8a8) {
+            // ModelSlim W8A8_DYNAMIC: load pre-quantized INT8 weights + FP32 scales directly!
+            // Verify exact 2D shapes, 1 finite scale/row, and symmetric zero finite offset.
+            auto check_zero_off = [&](const std::string& ok_key, int32_t exp_rows) {
+                if (!repo.has(ok_key)) return;
+                std::vector<float> ov;
+                if (!repo.read_f32_per_row_slice(ok_key, exp_rows, 0, exp_rows, ov)) {
+                    std::fprintf(stderr, "[qwen4_engine][rank=%d] FATAL invalid weight_offset in %s\n",
+                                 rank, ok_key.c_str());
+                    std::exit(2);
+                }
+                for (float v : ov) {
+                    if (v != 0.0f) {
+                        std::fprintf(stderr, "[qwen4_engine][rank=%d] FATAL non-zero weight_offset in %s\n",
+                                     rank, ok_key.c_str());
+                        std::exit(2);
+                    }
+                }
+            };
+            size_t w13_i8_bytes = static_cast<size_t>(e_per_rank) * (2 * I) * H;
+            size_t w2_i8_bytes  = static_cast<size_t>(e_per_rank) * H * I;
+            ensure_stage(std::max(w13_i8_bytes, w2_i8_bytes));
+
+            size_t half_bytes = static_cast<size_t>(I) * H;
+            std::vector<int8_t> h_w13(w13_i8_bytes);
+            std::vector<int8_t> eg, eu;
+            std::vector<float> sg, su;
+            std::vector<float> h_w13_sc(static_cast<size_t>(e_per_rank) * (2 * I));
+            for (int32_t e = 0; e < e_per_rank; ++e) {
+                std::string ep = prefix + "experts." + std::to_string(e_lo + e) + ".";
+                if (!repo.read_i8_2d(ep + "gate_proj.weight", I, H, eg)) std::exit(2);
+                if (!repo.read_i8_2d(ep + "up_proj.weight", I, H, eu)) std::exit(2);
+                if (!repo.read_f32_per_row_slice(ep + "gate_proj.weight_scale", I, 0, I, sg)) std::exit(2);
+                if (!repo.read_f32_per_row_slice(ep + "up_proj.weight_scale", I, 0, I, su)) std::exit(2);
+                check_zero_off(ep + "gate_proj.weight_offset", I);
+                check_zero_off(ep + "up_proj.weight_offset", I);
+                size_t off = static_cast<size_t>(e) * 2 * half_bytes;
+                std::memcpy(h_w13.data() + off, eg.data(), half_bytes);
+                std::memcpy(h_w13.data() + off + half_bytes, eu.data(), half_bytes);
+                std::memcpy(h_w13_sc.data() + static_cast<size_t>(e) * (2 * I), sg.data(), static_cast<size_t>(I) * 4);
+                std::memcpy(h_w13_sc.data() + static_cast<size_t>(e) * (2 * I) + I, su.data(), static_cast<size_t>(I) * 4);
+            }
+            q4_acl_check(rt.aclrtMemcpy(d_stage, w13_i8_bytes, h_w13.data(), w13_i8_bytes, ACL_MEMCPY_HOST_TO_DEVICE), "H2D w13_i8", rank);
+            m.w13_nz = dalloc(w13_i8_bytes, false);
+            m.w13_sc = upload_raw(h_w13_sc.data(), h_w13_sc.size() * 4);
+            {
+                rawops_q4_quant_pack_w8a8_desc_t qd{};
+                qd.struct_size = sizeof(qd);
+                qd.flags = RAWOPS_Q4_PACK_PREQUANT_I8;
+                qd.src_bf16 = d_stage;
+                qd.dst_nz_i8 = m.w13_nz;
+                qd.dst_sc_f32 = nullptr;
+                qd.E = e_per_rank;
+                qd.N = 2 * I;
+                qd.K = H;
+                qd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                if (ops.q4_quant_pack_w8a8_nz(&qd, stream) != 0) {
+                    std::fprintf(stderr, "[qwen4_engine][rank=%d] FATAL w13 prequant pack failed\n", rank);
+                    std::exit(2);
+                }
+                q4_acl_check(rt.aclrtSynchronizeStream(stream), "w13 prequant pack sync", rank);
+            }
+
+            size_t e_bytes = static_cast<size_t>(H) * I;
+            std::vector<int8_t> h_w2(w2_i8_bytes);
+            std::vector<int8_t> ed;
+            std::vector<float> sd;
+            std::vector<float> h_w2_sc(static_cast<size_t>(e_per_rank) * H);
+            for (int32_t e = 0; e < e_per_rank; ++e) {
+                std::string ep = prefix + "experts." + std::to_string(e_lo + e) + ".";
+                if (!repo.read_i8_2d(ep + "down_proj.weight", H, I, ed)) std::exit(2);
+                if (!repo.read_f32_per_row_slice(ep + "down_proj.weight_scale", H, 0, H, sd)) std::exit(2);
+                check_zero_off(ep + "down_proj.weight_offset", H);
+                std::memcpy(h_w2.data() + static_cast<size_t>(e) * e_bytes, ed.data(), e_bytes);
+                std::memcpy(h_w2_sc.data() + static_cast<size_t>(e) * H, sd.data(), static_cast<size_t>(H) * 4);
+            }
+            q4_acl_check(rt.aclrtMemcpy(d_stage, w2_i8_bytes, h_w2.data(), w2_i8_bytes, ACL_MEMCPY_HOST_TO_DEVICE), "H2D w2_i8", rank);
+            m.w2_nz = dalloc(w2_i8_bytes, false);
+            m.w2_sc = upload_raw(h_w2_sc.data(), h_w2_sc.size() * 4);
+            {
+                rawops_q4_quant_pack_w8a8_desc_t qd{};
+                qd.struct_size = sizeof(qd);
+                qd.flags = RAWOPS_Q4_PACK_PREQUANT_I8;
+                qd.src_bf16 = d_stage;
+                qd.dst_nz_i8 = m.w2_nz;
+                qd.dst_sc_f32 = nullptr;
+                qd.E = e_per_rank;
+                qd.N = H;
+                qd.K = I;
+                qd.max_aiv = static_cast<int32_t>(info.aiv_cores);
+                if (ops.q4_quant_pack_w8a8_nz(&qd, stream) != 0) {
+                    std::fprintf(stderr, "[qwen4_engine][rank=%d] FATAL w2 prequant pack failed\n", rank);
+                    std::exit(2);
+                }
+                q4_acl_check(rt.aclrtSynchronizeStream(stream), "w2 prequant pack sync", rank);
+            }
+            return m;
+        }
+
         size_t w13_bf16_bytes = static_cast<size_t>(e_per_rank) * (2 * I) * H * 2;
         size_t w2_bf16_bytes  = static_cast<size_t>(e_per_rank) * H * I * 2;
         ensure_stage(std::max(w13_bf16_bytes, w2_bf16_bytes));
 
-        std::string fused_gu = prefix + "experts.gate_up_proj";
-        std::string fused_dn = prefix + "experts.down_proj";
         if (repo.has(fused_gu)) {
             const uint8_t* ptr = nullptr;
             TensorMeta tm;
