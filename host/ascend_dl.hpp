@@ -160,6 +160,7 @@ struct RawOpsLib {
     int32_t (*gemm_bf16)(const rawops_gemm_bf16_desc_t*, void*) = nullptr;
     int32_t (*hc_down_act)(const rawops_hc_down_desc_t*, void*) = nullptr;
     int32_t (*moe_w8a8)(const rawops_moe_w8a8_desc_t*, void*) = nullptr;
+    int32_t (*moe_w4a8)(const rawops_moe_w4a8_desc_t*, void*) = nullptr;
     int32_t (*p2p_ar_hc_rmsnorm)(const rawops_p2p_ar_hc_rmsnorm_desc_t*, void*) = nullptr;
 
     // Optional Qwen4 full-model C-ABI v6 entry points
@@ -230,6 +231,7 @@ struct RawOpsLib {
         AscendRT::load_sym(handle, "rawops_gemm_bf16", gemm_bf16, false);
         AscendRT::load_sym(handle, "rawops_hc_down_act", hc_down_act, false);
         AscendRT::load_sym(handle, "rawops_moe_w8a8", moe_w8a8, false);
+        AscendRT::load_sym(handle, "rawops_moe_w4a8", moe_w4a8, false);
         AscendRT::load_sym(handle, "rawops_p2p_ar_hc_rmsnorm", p2p_ar_hc_rmsnorm, false);
 
         AscendRT::load_sym(handle, "rawops_q4_capabilities", q4_capabilities, false);
