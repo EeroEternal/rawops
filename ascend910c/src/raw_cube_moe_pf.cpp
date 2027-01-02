@@ -59,15 +59,20 @@ __aicore__ inline void raw_cube_moe_pf_gmm_entry(
     int32_t t_end = t_beg + base_tasks + (bid < rem_tasks ? 1 : 0);
     if (t_beg >= t_end) return;
 
-    // Invalidate only the group descriptor cachelines touched by this AIC core
+    // Invalidate every 64B cacheline covering [max_slots + g_min, max_slots + g_max]
+    // (stride 8 int32 = 32B + explicit tail handles both 32B- and 64B-aligned max_slots)
     int32_t g_min = t_beg / n_tiles;
     int32_t g_max = (t_end - 1) / n_tiles;
-    for (int32_t g = (g_min & ~15); g <= g_max; g += 16) {
+    for (int32_t g = g_min; g <= g_max; g += 8) {
         AscendC::DataCacheCleanAndInvalid<
             int32_t,
             AscendC::CacheLine::SINGLE_CACHE_LINE,
             AscendC::DcciDst::CACHELINE_OUT>(eidG[max_slots + g]);
     }
+    AscendC::DataCacheCleanAndInvalid<
+        int32_t,
+        AscendC::CacheLine::SINGLE_CACHE_LINE,
+        AscendC::DcciDst::CACHELINE_OUT>(eidG[max_slots + g_max]);
 
     AscendC::TPipe pipe;
     AscendC::TQue<AscendC::QuePosition::B1, 1> inQB1;

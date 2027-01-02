@@ -764,7 +764,7 @@ int32_t rawops_910c_moe_w8a8(
     if (T <= 0 || T > 2048 || E_loc <= 0 || E_loc > 128 || top_k <= 0 || top_k > 16) return -1;
     if (H <= 0 || H > 4096 || (H & 255) != 0) return -1;
     if (I <= 0 || I > 1024 || (I & 127) != 0 || ((2 * I) & 255) != 0) return -1;
-    if (max_slots < 256) return -1;
+    if (max_slots < 256 || (max_slots & 7) != 0) return -1;
     if (max_aic < 0) return -1;
 
     int32_t cap = (max_aic > 0) ? std::min(max_aic, kDefaultAic) : kDefaultAic;
