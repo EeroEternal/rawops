@@ -64,6 +64,14 @@
 #include "aclrtlaunch_raw_910c_aiv_moe_dequant_reduce_shared.h"
 #include "aclrtlaunch_raw_910c_cube_moe_w8a8_gmm_k256.h"
 #include "aclrtlaunch_raw_910c_cube_moe_w8a8_gmm_k128.h"
+#include "aclrtlaunch_raw_910c_aiv_moe_pf_route.h"
+#include "aclrtlaunch_raw_910c_aiv_moe_pf_quant_zz.h"
+#include "aclrtlaunch_raw_910c_aiv_moe_pf_swiglu_quant_zz.h"
+#include "aclrtlaunch_raw_910c_aiv_moe_pf_dequant_reduce_shared.h"
+#include "aclrtlaunch_raw_910c_cube_moe_w8a8_gmm_pf_k256_s8.h"
+#include "aclrtlaunch_raw_910c_cube_moe_w8a8_gmm_pf_k128_s8.h"
+#include "aclrtlaunch_raw_910c_cube_moe_w8a8_gmm_pf_k256_s4.h"
+#include "aclrtlaunch_raw_910c_cube_moe_w8a8_gmm_pf_k128_s4.h"
 #include "aclrtlaunch_raw_910c_aiv_noop.h"
 #include "aclrtlaunch_raw_910c_aic_noop.h"
 #include "aclrtlaunch_raw_910c_mix_noop.h"
@@ -753,23 +761,15 @@ int32_t rawops_910c_moe_w8a8(
     if (!num_act || !slot_eid || !slot_cnt || !slot_xsc || !tok_map) return -1;
     if (!a13_zz || !c13_i32 || !a2_zz || !a2_sc || !c2_i32) return -1;
     if (has_shared != 0 && (!shared_partial || !shared_gate)) return -1;
-    if (T <= 0 || T > 128 || E_loc <= 0 || E_loc > 128 || top_k <= 0 || top_k > 16) return -1;
-    if (static_cast<int64_t>(T) * static_cast<int64_t>(top_k) > 1024) return -1;
+    if (T <= 0 || T > 2048 || E_loc <= 0 || E_loc > 128 || top_k <= 0 || top_k > 16) return -1;
     if (H <= 0 || H > 4096 || (H & 255) != 0) return -1;
     if (I <= 0 || I > 1024 || (I & 127) != 0 || ((2 * I) & 255) != 0) return -1;
     if (max_slots < 256) return -1;
     if (max_aic < 0) return -1;
 
     int32_t cap = (max_aic > 0) ? std::min(max_aic, kDefaultAic) : kDefaultAic;
-    // Stage 1 (raw_910c_aiv_moe_route_quant_zz) processes at most MAX_MY_SLOTS=8 slots per AIV.
-    // Worst-case active slots across E_loc local experts for n_hits = T * top_k:
-    //   num_slots <= min(256, min(n_hits, E_loc + (n_hits - 1) / 16))
-    // Enforce aiv_grid * 8 >= worst_slots so Stage 1 never drops any routed slot.
     int64_t n_hits = static_cast<int64_t>(T) * static_cast<int64_t>(top_k);
-    int64_t worst_slots = std::min<int64_t>(
-        256, std::min<int64_t>(n_hits, static_cast<int64_t>(E_loc) + (n_hits - 1) / 16));
     int64_t aiv_cores = static_cast<int64_t>(cap) * 2LL;
-    if (aiv_cores * 8LL < worst_slots) return -1;
     uint32_t aic_grid = static_cast<uint32_t>(cap);
     uint32_t aiv_grid = static_cast<uint32_t>(aiv_cores);
     auto st = reinterpret_cast<aclrtStream>(stream);
@@ -783,6 +783,85 @@ int32_t rawops_910c_moe_w8a8(
     void* w13s_m   = const_cast<void*>(w13_sc);
     void* w2_m     = const_cast<void*>(w2_nz);
     void* w2s_m    = const_cast<void*>(w2_sc);
+
+    // Large-T Prefill Path (T > 128 or T * top_k > 1024): single-pass Cube W8A8 MoE up to T=2048
+    if (T > 128 || n_hits > 1024) {
+        if (max_slots > 2048 || (max_slots & 7) != 0) return -1;
+        int64_t worst_slots = std::min<int64_t>(
+            n_hits, static_cast<int64_t>(E_loc) + (n_hits - 1) / 16);
+        if (static_cast<int64_t>(max_slots) < worst_slots) return -1;
+
+        const int32_t max_sub = (H <= 2560) ? 8 : 4;
+        aclError err = ACL_SUCCESS;
+
+        // Stage 1a (1 AIV): chunked route + MAX_SUB=4/8 group desc + temp slot_tok in c13_i32
+        err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_aiv_moe_pf_route)(
+            1u, st,
+            tids_m, num_act, slot_eid, slot_cnt, tok_map, c13_i32,
+            T, e_lo, E_loc, top_k, max_slots, max_sub));
+        if (err != ACL_SUCCESS) return -1;
+
+        // Stage 1b (all AIV): per-slot BF16 -> INT8 quant + ZZ burst pack
+        err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_aiv_moe_pf_quant_zz)(
+            aiv_grid, st,
+            x_m, num_act, slot_cnt, c13_i32, slot_xsc, a13_zz,
+            H, max_slots));
+        if (err != ACL_SUCCESS) return -1;
+
+        // Stage 2 (all AIC): Large-T NT=128 MAX_SUB=8 (H<=2560) / MAX_SUB=4 (H>2560) Cube W8A8 GMM13
+        if (max_sub == 8) {
+            err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_moe_w8a8_gmm_pf_k256_s8)(
+                aic_grid, st, num_act, slot_eid, a13_zz, w13_m, c13_i32, 2 * I, H, max_slots));
+        } else {
+            err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_moe_w8a8_gmm_pf_k256_s4)(
+                aic_grid, st, num_act, slot_eid, a13_zz, w13_m, c13_i32, 2 * I, H, max_slots));
+        }
+        if (err != ACL_SUCCESS) return -1;
+
+        // Stage 3 (all AIV): Dequant + Unclamped SwiGLU + INT8 Quant & a2_zz
+        err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_aiv_moe_pf_swiglu_quant_zz)(
+            aiv_grid, st,
+            num_act, slot_eid, slot_cnt, slot_xsc, w13s_m, c13_i32, a2_zz, a2_sc, I, max_slots));
+        if (err != ACL_SUCCESS) return -1;
+
+        // Stage 4 (all AIC): Large-T Cube W8A8 GMM2
+        if (max_sub == 8) {
+            if ((I & 255) == 0) {
+                err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_moe_w8a8_gmm_pf_k256_s8)(
+                    aic_grid, st, num_act, slot_eid, a2_zz, w2_m, c2_i32, H, I, max_slots));
+            } else {
+                err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_moe_w8a8_gmm_pf_k128_s8)(
+                    aic_grid, st, num_act, slot_eid, a2_zz, w2_m, c2_i32, H, I, max_slots));
+            }
+        } else {
+            if ((I & 255) == 0) {
+                err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_moe_w8a8_gmm_pf_k256_s4)(
+                    aic_grid, st, num_act, slot_eid, a2_zz, w2_m, c2_i32, H, I, max_slots));
+            } else {
+                err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_moe_w8a8_gmm_pf_k128_s4)(
+                    aic_grid, st, num_act, slot_eid, a2_zz, w2_m, c2_i32, H, I, max_slots));
+            }
+        }
+        if (err != ACL_SUCCESS) return -1;
+
+        // Stage 5 (all AIV): Direct c2_i32 Dequant + Weighted Reduce + Shared Add
+        int32_t tile_h = ((H & 511) == 0) ? 512 : 256;
+        int32_t total_htasks = T * (H / tile_h);
+        uint32_t k5_grid = static_cast<uint32_t>(
+            total_htasks < static_cast<int32_t>(aiv_grid) ? total_htasks : static_cast<int32_t>(aiv_grid));
+        err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_aiv_moe_pf_dequant_reduce_shared)(
+            k5_grid, st,
+            num_act, slot_eid, a2_sc, tok_map, tw_m, w2s_m, c2_i32, shp_m, shg_m, out,
+            T, H, top_k, max_slots, has_shared));
+        return (err == ACL_SUCCESS) ? 0 : -1;
+    }
+
+    // Fast Decode/Verify Path (T <= 128 && T * top_k <= 1024): untouched zero-regression kernels
+    // Stage 1 (raw_910c_aiv_moe_route_quant_zz) processes at most MAX_MY_SLOTS=8 slots per AIV.
+    // Enforce aiv_grid * 8 >= worst_slots so Stage 1 never drops any routed slot.
+    int64_t worst_slots = std::min<int64_t>(
+        256, std::min<int64_t>(n_hits, static_cast<int64_t>(E_loc) + (n_hits - 1) / 16));
+    if (aiv_cores * 8LL < worst_slots) return -1;
 
     aclError err = ACL_SUCCESS;
     // Stage 1 (AIV_ONLY, 0 SyncAll): Replicated UB routing + fused per-slot INT8 quant & ZZ pack
@@ -845,7 +924,8 @@ int32_t rawops_get_info(rawops_info_t* out) {
     out->l0c_bytes    = 131072;
     out->capabilities = RAWOPS_CAP_PROBE | RAWOPS_CAP_GEMM_BF16 |
                         RAWOPS_CAP_GEMM_NZ | RAWOPS_CAP_HC_DOWN |
-                        RAWOPS_CAP_MOE_W8A8 | RAWOPS_CAP_P2P_AR_HC_RMSNORM;
+                        RAWOPS_CAP_MOE_W8A8 | RAWOPS_CAP_P2P_AR_HC_RMSNORM |
+                        RAWOPS_CAP_MOE_W8A8_PREFILL;
     out->reserved     = 0;
     std::strncpy(out->soc_name, RAWOPS_BUILD_SOC_NAME, sizeof(out->soc_name) - 1);
     out->soc_name[sizeof(out->soc_name) - 1] = '\0';

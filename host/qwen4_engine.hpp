@@ -549,6 +549,8 @@ public:
     static constexpr int32_t P2P_CHUNK = 192;
     static constexpr int32_t MOE_CHUNK = 64;
     static constexpr int32_t MOE_MAX_SLOTS = 256;
+    int32_t moe_chunk = MOE_CHUNK;
+    int32_t moe_max_slots = MOE_MAX_SLOTS;
     static constexpr int32_t LC_SCORE_CHUNK = 64;
     static constexpr int32_t MAX_PEN_PER_ROW = 2048;
 
@@ -1740,16 +1742,35 @@ public:
         moe_shared_act  = dalloc(static_cast<size_t>(mt) * sh_inter_local * 2, false);
         moe_partial_buf = dalloc(static_cast<size_t>(mt) * H * 2, false);
 
+        moe_chunk = MOE_CHUNK;
+        moe_max_slots = MOE_MAX_SLOTS;
+        const char* pf_env = std::getenv("RAWOPS_MOE_PREFILL");
+        const bool enable_moe_pf = ((info.capabilities & RAWOPS_CAP_MOE_W8A8_PREFILL) != 0u) &&
+                                   !(pf_env && pf_env[0] == '0' && pf_env[1] == '\0');
+        if (enable_moe_pf) {
+            int32_t cand = std::min(mt, 2048);
+            while (cand > MOE_CHUNK) {
+                int64_t nh = static_cast<int64_t>(cand) * cfg.num_experts_per_tok;
+                int64_t ws = std::min<int64_t>(nh, static_cast<int64_t>(e_per_rank) + (nh - 1) / 16);
+                int64_t ws_al = (ws + 7) & ~7LL;
+                if (ws_al <= 2048) {
+                    moe_chunk = cand;
+                    moe_max_slots = static_cast<int32_t>(std::max<int64_t>(256, ws_al));
+                    break;
+                }
+                cand >>= 1;
+            }
+        }
         moe_num_act  = dalloc(256, true);
-        moe_slot_eid = dalloc(static_cast<size_t>(MOE_MAX_SLOTS) * 4, true);
-        moe_slot_cnt = dalloc(static_cast<size_t>(MOE_MAX_SLOTS) * 4, true);
-        moe_slot_xsc = dalloc(static_cast<size_t>(MOE_MAX_SLOTS) * 16 * 4, true);
-        moe_tok_map  = dalloc(static_cast<size_t>(MOE_CHUNK) * 16 * 4, true);
-        moe_a13_zz   = dalloc(static_cast<size_t>(MOE_MAX_SLOTS) * 16 * H, false);
-        moe_c13_i32  = dalloc(static_cast<size_t>(MOE_MAX_SLOTS) * 16 * (2 * I) * 4, false);
-        moe_a2_zz    = dalloc(static_cast<size_t>(MOE_MAX_SLOTS) * 16 * I, false);
-        moe_a2_sc    = dalloc(static_cast<size_t>(MOE_MAX_SLOTS) * 16 * 4, false);
-        moe_c2_i32   = dalloc(static_cast<size_t>(MOE_MAX_SLOTS) * 16 * H * 4, false);
+        moe_slot_eid = dalloc(static_cast<size_t>(moe_max_slots) * 2 * 4, true);
+        moe_slot_cnt = dalloc(static_cast<size_t>(moe_max_slots) * 4, true);
+        moe_slot_xsc = dalloc(static_cast<size_t>(moe_max_slots) * 16 * 4, true);
+        moe_tok_map  = dalloc(static_cast<size_t>(moe_chunk) * 16 * 4, true);
+        moe_a13_zz   = dalloc(static_cast<size_t>(moe_max_slots) * 16 * H, false);
+        moe_c13_i32  = dalloc(static_cast<size_t>(moe_max_slots) * 16 * (2 * I) * 4, false);
+        moe_a2_zz    = dalloc(static_cast<size_t>(moe_max_slots) * 16 * I, false);
+        moe_a2_sc    = dalloc(static_cast<size_t>(moe_max_slots) * 16 * 4, false);
+        moe_c2_i32   = dalloc(static_cast<size_t>(moe_max_slots) * 16 * H * 4, false);
 
         sample_h_buf             = dalloc(static_cast<size_t>(max_sample_rows) * H * 2, false);
         local_logits_buf         = dalloc(static_cast<size_t>(max_sample_rows) * vocab_per_rank * 2, false);
@@ -2748,9 +2769,9 @@ public:
 
             emit_gemm_nz_nt(moe_shared_act, moe.w_shared_down_nz, attn_partial_buf, rows, H, sh_inter_local);
 
-            // Chunked W8A8 MoE (<= 64 rows/call guarantees <= 640 hits <= 1024 and <= 104 slots <= 256)
-            for (int32_t r0 = 0; r0 < rows; r0 += MOE_CHUNK) {
-                int32_t cur = std::min(MOE_CHUNK, rows - r0);
+            // W8A8 MoE: single call up to moe_chunk (<= 2048 when RAWOPS_CAP_MOE_W8A8_PREFILL is present)
+            for (int32_t r0 = 0; r0 < rows; r0 += moe_chunk) {
+                int32_t cur = std::min(moe_chunk, rows - r0);
                 rawops_moe_w8a8_desc_t md{};
                 md.struct_size = sizeof(md);
                 md.flags = RAWOPS_MOE_HAS_SHARED;
@@ -2780,7 +2801,7 @@ public:
                 md.e_lo = e_lo;
                 md.E_loc = e_per_rank;
                 md.top_k = cfg.num_experts_per_tok;
-                md.max_slots = MOE_MAX_SLOTS;
+                md.max_slots = moe_max_slots;
                 md.max_aic = static_cast<int32_t>(info.aic_cores);
                 q4_op_check(ops.moe_w8a8(&md, stream), "moe_w8a8");
             }
@@ -3286,8 +3307,8 @@ public:
             q4_op_check(ops.q4_router_topk_shared(&rd, stream), "mtp q4_router_topk_shared");
         }
         emit_gemm_nz_nt(moe_shared_act, moe.w_shared_down_nz, attn_partial_buf, out_rows, H, sh_inter_local);
-        for (int32_t r0 = 0; r0 < out_rows; r0 += MOE_CHUNK) {
-            int32_t cur = std::min(MOE_CHUNK, out_rows - r0);
+        for (int32_t r0 = 0; r0 < out_rows; r0 += moe_chunk) {
+            int32_t cur = std::min(moe_chunk, out_rows - r0);
             rawops_moe_w8a8_desc_t md{};
             md.struct_size = sizeof(md);
             md.flags = RAWOPS_MOE_HAS_SHARED;
@@ -3317,7 +3338,7 @@ public:
             md.e_lo = e_lo;
             md.E_loc = e_per_rank;
             md.top_k = cfg.num_experts_per_tok;
-            md.max_slots = MOE_MAX_SLOTS;
+            md.max_slots = moe_max_slots;
             md.max_aic = static_cast<int32_t>(info.aic_cores);
             q4_op_check(ops.moe_w8a8(&md, stream), "mtp moe_w8a8");
         }
