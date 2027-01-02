@@ -125,12 +125,18 @@ int32_t rawops_910c_release_device_scratch(void);
 // Eliminates all 10-11 cross-core SyncAll barriers and MIX scheduling tax.
 // Directly consumes pack_cube_w8a8_nz weights (w13_nz, w2_nz) and writes local BF16 out [T, H]
 // including optional fused (+ shared_partial * shared_gate).
-// Supported decode/verify regime:
+// Scratch requirements (both decode and prefill paths):
+//   num_act [8] int32, slot_eid [2 * max_slots] int32, slot_cnt [max_slots] int32,
+//   slot_xsc [max_slots * 16] f32, tok_map [T, 16] int32, max_slots >= 256, (max_slots & 7) == 0.
+// Supported decode/verify regime (fast path, untouched):
 //   1 <= T <= 128, 1 <= top_k <= 16, T * top_k <= 1024, 1 <= E_loc <= 128,
-//   H % 256 == 0 (H <= 4096), I % 128 == 0, (2*I) % 256 == 0, I <= 1024, max_slots >= 256.
+//   H % 256 == 0 (H <= 4096), I % 128 == 0, (2*I) % 256 == 0, I <= 1024.
+// Supported large-T prefill regime (when RAWOPS_CAP_MOE_W8A8_PREFILL is reported, T > 128 or T * top_k > 1024):
+//   1 <= T <= 2048, 256 <= max_slots <= 2048,
+//   max_slots >= min(T * top_k, E_loc + (T * top_k - 1) / 16).
 //   max_aic >= 0 (0 defaults to target build's AIC core count, values above it are clamped;
 //   query rawops_get_info().aic_cores, e.g. 24 on 910C / 20 on 910B3/B4); Stage 1 AIV capacity
-//   requires (2 * cap * 8) >= min(256, min(T * top_k, E_loc + (T * top_k - 1) / 16)).
+//   (decode path) requires (2 * cap * 8) >= min(256, min(T * top_k, E_loc + (T * top_k - 1) / 16)).
 //   When has_shared != 0, both shared_partial and shared_gate must be non-null.
 int32_t rawops_910c_moe_w8a8(
     const void* x,

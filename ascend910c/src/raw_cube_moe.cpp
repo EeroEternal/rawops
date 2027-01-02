@@ -433,12 +433,16 @@ __aicore__ inline void raw_cube_moe_gmm_entry(
     if (num_groups > RAW_CUBE_MOE_MAX_GROUPS) num_groups = RAW_CUBE_MOE_MAX_GROUPS;
 
     int32_t grp_desc[RAW_CUBE_MOE_MAX_GROUPS];
-    for (int32_t g = 0; g < num_groups; g += 16) {
+    for (int32_t g = 0; g < num_groups; g += 8) {
         AscendC::DataCacheCleanAndInvalid<
             int32_t,
             AscendC::CacheLine::SINGLE_CACHE_LINE,
             AscendC::DcciDst::CACHELINE_OUT>(eidG[max_slots + g]);
     }
+    AscendC::DataCacheCleanAndInvalid<
+        int32_t,
+        AscendC::CacheLine::SINGLE_CACHE_LINE,
+        AscendC::DcciDst::CACHELINE_OUT>(eidG[max_slots + num_groups - 1]);
     for (int32_t g = 0; g < num_groups; ++g) {
         grp_desc[g] = eidG.GetValue(max_slots + g);
     }

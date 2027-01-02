@@ -29,6 +29,7 @@ enum rawops_cap_flags_t {
     RAWOPS_CAP_HC_DOWN           = (1u << 3),
     RAWOPS_CAP_MOE_W8A8          = (1u << 4),
     RAWOPS_CAP_P2P_AR_HC_RMSNORM = (1u << 5),
+    RAWOPS_CAP_MOE_W8A8_PREFILL  = (1u << 6),
 };
 
 #define RAWOPS_P2P_FLAG_SLOT_BYTES   2048ull
@@ -166,11 +167,19 @@ typedef struct rawops_p2p_ar_hc_rmsnorm_desc_t {
 } rawops_p2p_ar_hc_rmsnorm_desc_t;
 
 // Constraints:
-//   - rawops_moe_w8a8: 1 <= T <= 128, 1 <= top_k <= 16, T * top_k <= 1024, 1 <= E_loc <= 128;
-//     max_aic >= 0 (0 defaults to target build's AIC core count, clamped to it;
-//     query rawops_get_info().aic_cores) and Stage 1 AIV capacity
-//     2 * cap * 8 >= min(256, min(T * top_k, E_loc + (T * top_k - 1) / 16));
-//     when RAWOPS_MOE_HAS_SHARED is set, both shared_partial and shared_gate must be non-null.
+//   - rawops_moe_w8a8:
+//     * Common scratch layout (both paths): num_act [8] int32, slot_eid [2 * max_slots] int32
+//       (lower half: slot expert IDs; upper half at [max_slots..]: Cube group descriptors),
+//       slot_cnt [max_slots] int32, slot_xsc [max_slots * 16] f32, tok_map [T, 16] int32,
+//       max_slots >= 256 and (max_slots & 7) == 0 (32B-aligned grpDesc base).
+//     * Decode/verify fast path: 1 <= T <= 128, 1 <= top_k <= 16, T * top_k <= 1024, 1 <= E_loc <= 128,
+//       Stage 1 AIV capacity 2 * cap * 8 >= min(256, min(T * top_k, E_loc + (T * top_k - 1) / 16)).
+//     * Large-T prefill path (when RAWOPS_CAP_MOE_W8A8_PREFILL is reported, T > 128 or T * top_k > 1024):
+//       1 <= T <= 2048, 1 <= top_k <= 16, 1 <= E_loc <= 128, 256 <= max_slots <= 2048,
+//       max_slots >= min(T * top_k, E_loc + (T * top_k - 1) / 16).
+//     * Both paths: max_aic >= 0 (0 defaults to target build's AIC core count, clamped to it;
+//       query rawops_get_info().aic_cores); when RAWOPS_MOE_HAS_SHARED is set, both shared_partial
+//       and shared_gate must be non-null.
 //   - rawops_p2p_ar_hc_rmsnorm: when world_size > 1, world_size * T * H * 2 <= 8 MiB (P2P slot);
 //     T <= INT32_MAX / 4, H <= 4096, (H % 64) == 0.
 // Unified C-ABI v5 entry points (all <= 2 pointer args, ftlc -fdlopen compatible)

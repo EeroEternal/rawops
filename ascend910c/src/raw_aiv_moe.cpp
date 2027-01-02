@@ -445,6 +445,7 @@ extern "C" __global__ __aicore__ void raw_910c_aiv_moe_swiglu_quant_zz(
     if (num_active > RAW_MOE_MAX_SLOTS) num_active = RAW_MOE_MAX_SLOTS;
 
     constexpr int32_t TILE_N = 128;
+    const int32_t rows_per_pass = (I > 512) ? 8 : 16;
     int32_t n_al = (num_active + 7) & ~7;
     auto slotEidBuf = raw_moe_ub_alloc<int32_t>(ub, n_al, off);
     auto slotCntBuf = raw_moe_ub_alloc<int32_t>(ub, n_al, off);
@@ -455,7 +456,7 @@ extern "C" __global__ __aicore__ void raw_910c_aiv_moe_swiglu_quant_zz(
     auto cTileG1    = raw_moe_ub_alloc<int32_t>(ub, TILE_N * 16, off);
     auto cTileU1    = raw_moe_ub_alloc<int32_t>(ub, TILE_N * 16, off);
     auto w13Sc      = raw_moe_ub_alloc<float>(ub, 2 * I, off);
-    auto actI32     = raw_moe_ub_alloc<int32_t>(ub, 32 * I, off);
+    auto actI32     = raw_moe_ub_alloc<int32_t>(ub, 2 * rows_per_pass * I, off);
     auto gF         = raw_moe_ub_alloc<float>(ub, I, off);
     auto uF         = raw_moe_ub_alloc<float>(ub, I, off);
     auto tF         = raw_moe_ub_alloc<float>(ub, I, off);
@@ -519,54 +520,6 @@ extern "C" __global__ __aicore__ void raw_910c_aiv_moe_swiglu_quant_zz(
         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
 
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
-        AscendC::DataCopy(cTileG0, c13G[c_slot_base], TILE_N * 16);
-        AscendC::DataCopy(cTileU0, c13G[c_slot_base + static_cast<int64_t>(I) * 16], TILE_N * 16);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
-
-        for (int32_t ti = 0; ti < n_tiles_i; ++ti) {
-            int32_t i0 = ti * TILE_N;
-            const bool is0 = ((ti & 1) == 0);
-            auto ev_c = is0 ? EVENT_ID2 : EVENT_ID3;
-            auto ev_n = is0 ? EVENT_ID3 : EVENT_ID2;
-            auto& cG_cur = is0 ? cTileG0 : cTileG1;
-            auto& cU_cur = is0 ? cTileU0 : cTileU1;
-            auto& cG_nxt = is0 ? cTileG1 : cTileG0;
-            auto& cU_nxt = is0 ? cTileU1 : cTileU0;
-
-            if (ti + 1 < n_tiles_i) {
-                int32_t i_nxt = (ti + 1) * TILE_N;
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ev_n);
-                AscendC::DataCopy(
-                    cG_nxt,
-                    c13G[c_slot_base + static_cast<int64_t>(i_nxt) * 16],
-                    TILE_N * 16);
-                AscendC::DataCopy(
-                    cU_nxt,
-                    c13G[c_slot_base + static_cast<int64_t>(I + i_nxt) * 16],
-                    TILE_N * 16);
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ev_n);
-            }
-
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ev_c);
-            for (int32_t m = 0; m < cnt; ++m) {
-                auto gRow = actI32[(2 * m) * I];
-                auto uRow = actI32[(2 * m + 1) * I];
-                AscendC::Gather(
-                    gRow[i0], cG_cur, gatherOff, static_cast<uint32_t>(m * 4), TILE_N);
-                AscendC::Gather(
-                    uRow[i0], cU_cur, gatherOff, static_cast<uint32_t>(m * 4), TILE_N);
-            }
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ev_c);
-        }
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
-        AscendC::PipeBarrier<PIPE_V>();
-
         auto ev_out = (out_par == 0) ? EVENT_ID4 : EVENT_ID5;
         auto& scOutBuf = (out_par == 0) ? scOutBuf0 : scOutBuf1;
         auto& a2ZzSlot = (out_par == 0) ? a2ZzSlot0 : a2ZzSlot1;
@@ -576,72 +529,131 @@ extern "C" __global__ __aicore__ void raw_910c_aiv_moe_swiglu_quant_zz(
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev_out);
         }
 
-        for (int32_t m = 0; m < cnt; ++m) {
-            float x_sc = xScBuf.GetValue(m);
-            auto gRow = actI32[(2 * m) * I];
-            auto uRow = actI32[(2 * m + 1) * I];
-            AscendC::Cast(gF, gRow, AscendC::RoundMode::CAST_NONE, I);
-            AscendC::Cast(uF, uRow, AscendC::RoundMode::CAST_NONE, I);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Mul(gF, gF, w13Sc[0], I);
-            AscendC::Mul(uF, uF, w13Sc[I], I);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Muls(gF, gF, x_sc, I);
-            AscendC::Muls(uF, uF, x_sc, I);
+        bool waited_meta = false;
+        for (int32_t m0 = 0; m0 < cnt; m0 += rows_per_pass) {
+            int32_t cur_m = cnt - m0;
+            if (cur_m > rows_per_pass) cur_m = rows_per_pass;
+
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
+            AscendC::DataCopy(cTileG0, c13G[c_slot_base], TILE_N * 16);
+            AscendC::DataCopy(cTileU0, c13G[c_slot_base + static_cast<int64_t>(I) * 16], TILE_N * 16);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
+
+            for (int32_t ti = 0; ti < n_tiles_i; ++ti) {
+                int32_t i0 = ti * TILE_N;
+                const bool is0 = ((ti & 1) == 0);
+                auto ev_c = is0 ? EVENT_ID2 : EVENT_ID3;
+                auto ev_n = is0 ? EVENT_ID3 : EVENT_ID2;
+                auto& cG_cur = is0 ? cTileG0 : cTileG1;
+                auto& cU_cur = is0 ? cTileU0 : cTileU1;
+                auto& cG_nxt = is0 ? cTileG1 : cTileG0;
+                auto& cU_nxt = is0 ? cTileU1 : cTileU0;
+
+                if (ti + 1 < n_tiles_i) {
+                    int32_t i_nxt = (ti + 1) * TILE_N;
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ev_n);
+                    AscendC::DataCopy(
+                        cG_nxt,
+                        c13G[c_slot_base + static_cast<int64_t>(i_nxt) * 16],
+                        TILE_N * 16);
+                    AscendC::DataCopy(
+                        cU_nxt,
+                        c13G[c_slot_base + static_cast<int64_t>(I + i_nxt) * 16],
+                        TILE_N * 16);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ev_n);
+                }
+
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ev_c);
+                for (int32_t dm = 0; dm < cur_m; ++dm) {
+                    int32_t m = m0 + dm;
+                    auto gRow = actI32[(2 * dm) * I];
+                    auto uRow = actI32[(2 * dm + 1) * I];
+                    AscendC::Gather(
+                        gRow[i0], cG_cur, gatherOff, static_cast<uint32_t>(m * 4), TILE_N);
+                    AscendC::Gather(
+                        uRow[i0], cU_cur, gatherOff, static_cast<uint32_t>(m * 4), TILE_N);
+                }
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ev_c);
+            }
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
+            if (!waited_meta) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
+                waited_meta = true;
+            }
             AscendC::PipeBarrier<PIPE_V>();
 
-            AscendC::Muls(tF, gF, -1.0f, I);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Mins(tF, tF, 80.0f, I);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Exp(tF, tF, I);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Adds(tF, tF, 1.0f, I);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Reciprocal(tF, tF, I);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Mul(gF, gF, tF, I);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Mul(gF, gF, uF, I);
-            AscendC::PipeBarrier<PIPE_V>();
-
-            AscendC::Abs(tF, gF, I);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::ReduceMax<float>(maxBuf, tF, uF, I, false);
-            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-
-            float amax = maxBuf.GetValue(0);
-            if (amax < 1.0e-8f) amax = 1.0e-8f;
-            float sc = amax / 127.0f;
-            float inv_sc = 127.0f / amax;
-            scOutBuf.SetValue(m, sc);
-
-            AscendC::Muls(gF, gF, inv_sc, I);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Mins(gF, gF, 127.0f, I);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Maxs(gF, gF, -127.0f, I);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(qHalf, gF, AscendC::RoundMode::CAST_RINT, I);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(qI8, qHalf, AscendC::RoundMode::CAST_RINT, I);
-            if (cnt >= 4) {
+            for (int32_t dm = 0; dm < cur_m; ++dm) {
+                int32_t m = m0 + dm;
+                float x_sc = xScBuf.GetValue(m);
+                auto gRow = actI32[(2 * dm) * I];
+                auto uRow = actI32[(2 * dm + 1) * I];
+                AscendC::Cast(gF, gRow, AscendC::RoundMode::CAST_NONE, I);
+                AscendC::Cast(uF, uRow, AscendC::RoundMode::CAST_NONE, I);
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Copy(
-                    a2ZzU16[m * 16],
-                    qI8U16,
-                    uint64_t{64},
-                    rep_4blk,
-                    AscendC::CopyRepeatParams{16, 1, 64, 4});
+                AscendC::Mul(gF, gF, w13Sc[0], I);
+                AscendC::Mul(uF, uF, w13Sc[I], I);
                 AscendC::PipeBarrier<PIPE_V>();
-            } else {
-                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-                AscendC::DataCopy(
-                    a2ZzG[a2_slot_base + static_cast<int64_t>(m) * 32], qI8, sc_p);
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+                AscendC::Muls(gF, gF, x_sc, I);
+                AscendC::Muls(uF, uF, x_sc, I);
+                AscendC::PipeBarrier<PIPE_V>();
+
+                AscendC::Muls(tF, gF, -1.0f, I);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Mins(tF, tF, 80.0f, I);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Exp(tF, tF, I);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Adds(tF, tF, 1.0f, I);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Reciprocal(tF, tF, I);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Mul(gF, gF, tF, I);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Mul(gF, gF, uF, I);
+                AscendC::PipeBarrier<PIPE_V>();
+
+                AscendC::Abs(tF, gF, I);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::ReduceMax<float>(maxBuf, tF, uF, I, false);
+                AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+
+                float amax = maxBuf.GetValue(0);
+                if (amax < 1.0e-8f) amax = 1.0e-8f;
+                float sc = amax / 127.0f;
+                float inv_sc = 127.0f / amax;
+                scOutBuf.SetValue(m, sc);
+
+                AscendC::Muls(gF, gF, inv_sc, I);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Mins(gF, gF, 127.0f, I);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Maxs(gF, gF, -127.0f, I);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Cast(qHalf, gF, AscendC::RoundMode::CAST_RINT, I);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Cast(qI8, qHalf, AscendC::RoundMode::CAST_RINT, I);
+                if (cnt >= 4) {
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Copy(
+                        a2ZzU16[m * 16],
+                        qI8U16,
+                        uint64_t{64},
+                        rep_4blk,
+                        AscendC::CopyRepeatParams{16, 1, 64, 4});
+                    AscendC::PipeBarrier<PIPE_V>();
+                } else {
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                    AscendC::DataCopy(
+                        a2ZzG[a2_slot_base + static_cast<int64_t>(m) * 32], qI8, sc_p);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+                }
             }
         }
 
