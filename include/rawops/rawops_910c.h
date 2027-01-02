@@ -220,13 +220,16 @@ int32_t rawops_910c_moe_w4a8(
 // (ABI v5 extension) for zero-conflict embedding into external runtimes.
 //
 // Common caller contract:
-//   - ws must be 64-byte aligned device memory; safe upper bound across all 3 ops is
-//     max_aic * 384 KiB (9 MiB for 24 AIC on 910C, 7.5 MiB for 20 AIC on 910B4).
+//   - ws must be 64-byte aligned device memory.
+//   - effective_cap = (max_aic > 0 && max_aic <= build_aic) ? max_aic : build_aic
+//     (where build_aic is 24 on 910C and 20 on 910B3/B4; max_aic == 0 uses build_aic).
+//     Safe workspace upper bound across all 3 ops is effective_cap * 384 KiB
+//     (9 MiB on 910C, 7.5 MiB on 910B4).
 //   - Returns 0 on success, -1 on invalid arguments or launch error, -2 if ws_bytes is
 //     smaller than grid * per_aic_ws (384 KiB GDN / 128 KiB Indexer / 192 KiB QSA).
 //
 // 1) GDN chunkwise WY prefill:
-//   - Updates ssm_states in-place and writes FP32 y_raw [num_rows, n_v, 128].
+//   - Updates FP32 ssm_states in-place and writes BF16 y_raw [num_rows, n_v, 128].
 //   - Caller runs its own gated RMSNorm epilogue on y_raw -> out_bf16.
 int32_t rawops_910c_gdn_prefill_cube(
     const void* qkv_conv,
