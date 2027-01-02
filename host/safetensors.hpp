@@ -418,6 +418,36 @@ public:
         return true;
     }
 
+    static bool validate_slice0(const TensorMeta& tm, int64_t d0_start, int64_t d0_count,
+                                size_t elem_bytes, int64_t& out_cnt, int64_t& out_stride0) {
+        if (tm.shape.empty() || tm.end < tm.begin) return false;
+        int64_t d0 = tm.shape[0];
+        if (d0 < 0 || d0_start < 0 || d0_start > d0) return false;
+        int64_t cnt = (d0_count < 0) ? (d0 - d0_start) : d0_count;
+        if (cnt < 0 || cnt > d0 - d0_start) return false;
+        int64_t stride0 = 1;
+        for (size_t i = 1; i < tm.shape.size(); ++i) {
+            if (tm.shape[i] < 0) return false;
+            if (tm.shape[i] != 0 && stride0 > INT64_MAX / tm.shape[i]) return false;
+            stride0 *= tm.shape[i];
+        }
+        if (d0 != 0 && stride0 > INT64_MAX / d0) return false;
+        uint64_t total_elems = static_cast<uint64_t>(d0) * static_cast<uint64_t>(stride0);
+        if (elem_bytes > 0 && total_elems > UINT64_MAX / elem_bytes) return false;
+        if ((tm.end - tm.begin) < total_elems * elem_bytes) return false;
+        out_cnt = cnt;
+        out_stride0 = stride0;
+        return true;
+    }
+
+    static bool is_per_row_1d(const TensorMeta& tm, int64_t exp_rows) {
+        if (tm.shape.empty() || tm.shape[0] != exp_rows) return false;
+        for (size_t i = 1; i < tm.shape.size(); ++i) {
+            if (tm.shape[i] != 1) return false;
+        }
+        return true;
+    }
+
     std::string dtype_of(const std::string& key) {
         const uint8_t* ptr = nullptr;
         TensorMeta tm;
@@ -425,19 +455,45 @@ public:
         return tm.dtype;
     }
 
+    // Read per-row FP32 vector (shape [N] or [N, 1], finite values) for slice [d0_start, d0_start+cnt)
+    bool read_f32_per_row_slice(const std::string& key, int64_t exp_total_rows,
+                                int64_t d0_start, int64_t d0_count,
+                                std::vector<float>& dst) {
+        const uint8_t* ptr = nullptr;
+        TensorMeta tm;
+        if (!lookup(key, ptr, tm)) return false;
+        if (!is_per_row_1d(tm, exp_total_rows)) return false;
+        if (!read_f32_slice0(key, d0_start, d0_count, dst)) return false;
+        for (float v : dst) {
+            if (!std::isfinite(v)) return false;
+        }
+        return true;
+    }
+
+    // Read exact 2D [exp_rows, exp_cols] INT8 tensor
+    bool read_i8_2d(const std::string& key, int64_t exp_rows, int64_t exp_cols,
+                    std::vector<int8_t>& dst) {
+        const uint8_t* ptr = nullptr;
+        TensorMeta tm;
+        if (!lookup(key, ptr, tm) || tm.dtype != "I8") return false;
+        if (tm.shape.size() != 2 || tm.shape[0] != exp_rows || tm.shape[1] != exp_cols) return false;
+        return read_i8_slice0(key, 0, exp_rows, dst);
+    }
+
     // Read full tensor or dim-0 slice [d0_start, d0_start + d0_count) as INT8 into dst
     bool read_i8_slice0(const std::string& key, int64_t d0_start, int64_t d0_count,
                         std::vector<int8_t>& dst) {
         const uint8_t* ptr = nullptr;
         TensorMeta tm;
-        if (!lookup(key, ptr, tm) || tm.shape.empty() || tm.dtype != "I8") return false;
-        int64_t stride0 = 1;
-        for (size_t i = 1; i < tm.shape.size(); ++i) stride0 *= tm.shape[i];
-        int64_t cnt = (d0_count < 0) ? (tm.shape[0] - d0_start) : d0_count;
+        if (!lookup(key, ptr, tm) || tm.dtype != "I8") return false;
+        int64_t cnt = 0, stride0 = 0;
+        if (!validate_slice0(tm, d0_start, d0_count, 1, cnt, stride0)) return false;
         int64_t n_elems = cnt * stride0;
         dst.resize(static_cast<size_t>(n_elems));
-        std::memcpy(dst.data(), ptr + static_cast<size_t>(d0_start * stride0),
-                    static_cast<size_t>(n_elems));
+        if (n_elems > 0) {
+            std::memcpy(dst.data(), ptr + static_cast<size_t>(d0_start * stride0),
+                        static_cast<size_t>(n_elems));
+        }
         return true;
     }
 
@@ -447,15 +503,21 @@ public:
         const uint8_t* ptr = nullptr;
         TensorMeta tm;
         if (!lookup(key, ptr, tm)) return false;
-        if (tm.shape.empty()) return false;
-        int64_t stride0 = 1;
-        for (size_t i = 1; i < tm.shape.size(); ++i) stride0 *= tm.shape[i];
-        int64_t cnt = (d0_count < 0) ? (tm.shape[0] - d0_start) : d0_count;
+        size_t eb = (tm.dtype == "BF16") ? 2 : (tm.dtype == "F32" ? 4 : (tm.dtype == "I8" ? 1 : 0));
+        if (eb == 0) {
+            std::fprintf(stderr, "[safetensors] unsupported dtype %s for %s\n",
+                         tm.dtype.c_str(), key.c_str());
+            return false;
+        }
+        int64_t cnt = 0, stride0 = 0;
+        if (!validate_slice0(tm, d0_start, d0_count, eb, cnt, stride0)) return false;
         int64_t n_elems = cnt * stride0;
         dst.resize(static_cast<size_t>(n_elems));
         if (tm.dtype == "BF16") {
-            std::memcpy(dst.data(), ptr + static_cast<size_t>(d0_start * stride0) * 2,
-                        static_cast<size_t>(n_elems) * 2);
+            if (n_elems > 0) {
+                std::memcpy(dst.data(), ptr + static_cast<size_t>(d0_start * stride0) * 2,
+                            static_cast<size_t>(n_elems) * 2);
+            }
             return true;
         }
         if (tm.dtype == "F32") {
@@ -465,14 +527,18 @@ public:
         }
         if (tm.dtype == "I8" && has(key + "_scale")) {
             std::vector<int8_t> raw_i8(static_cast<size_t>(n_elems));
-            std::memcpy(raw_i8.data(), ptr + static_cast<size_t>(d0_start * stride0),
-                        static_cast<size_t>(n_elems));
+            if (n_elems > 0) {
+                std::memcpy(raw_i8.data(), ptr + static_cast<size_t>(d0_start * stride0),
+                            static_cast<size_t>(n_elems));
+            }
             std::vector<float> sc, off;
-            if (!read_f32_slice0(key + "_scale", d0_start, cnt, sc) ||
-                static_cast<int64_t>(sc.size()) < cnt) return false;
-            bool has_off = has(key + "_offset") &&
-                           read_f32_slice0(key + "_offset", d0_start, cnt, off) &&
-                           static_cast<int64_t>(off.size()) >= cnt;
+            if (!read_f32_per_row_slice(key + "_scale", tm.shape[0], d0_start, cnt, sc) ||
+                static_cast<int64_t>(sc.size()) != cnt) return false;
+            bool has_off = has(key + "_offset");
+            if (has_off) {
+                if (!read_f32_per_row_slice(key + "_offset", tm.shape[0], d0_start, cnt, off) ||
+                    static_cast<int64_t>(off.size()) != cnt) return false;
+            }
             for (int64_t r = 0; r < cnt; ++r) {
                 float s = sc[static_cast<size_t>(r)];
                 float z = has_off ? off[static_cast<size_t>(r)] : 0.0f;
@@ -495,16 +561,26 @@ public:
         const uint8_t* ptr = nullptr;
         TensorMeta tm;
         if (!lookup(key, ptr, tm)) return false;
-        if (tm.shape.size() != 2) return false;
+        if (tm.shape.size() != 2 || tm.end < tm.begin) return false;
         int64_t N = tm.shape[0];
         int64_t K = tm.shape[1];
+        if (N < 0 || K < 0 || col_start < 0 || col_count < 0 || col_start > K || col_count > K - col_start) {
+            return false;
+        }
+        size_t eb = (tm.dtype == "BF16") ? 2 : (tm.dtype == "F32" ? 4 : (tm.dtype == "I8" ? 1 : 0));
+        if (eb == 0) return false;
+        if (N != 0 && static_cast<uint64_t>(K) > UINT64_MAX / static_cast<uint64_t>(N)) return false;
+        uint64_t total_elems = static_cast<uint64_t>(N) * static_cast<uint64_t>(K);
+        if (total_elems > UINT64_MAX / eb || (tm.end - tm.begin) < total_elems * eb) return false;
         out_rows = N;
         dst.resize(static_cast<size_t>(N * col_count));
         if (tm.dtype == "BF16") {
             const uint16_t* sp = reinterpret_cast<const uint16_t*>(ptr);
             for (int64_t r = 0; r < N; ++r) {
-                std::memcpy(dst.data() + r * col_count, sp + r * K + col_start,
-                            static_cast<size_t>(col_count) * 2);
+                if (col_count > 0) {
+                    std::memcpy(dst.data() + r * col_count, sp + r * K + col_start,
+                                static_cast<size_t>(col_count) * 2);
+                }
             }
             return true;
         }
@@ -521,15 +597,19 @@ public:
             std::vector<int8_t> raw_slice(static_cast<size_t>(N * col_count));
             const int8_t* sp = reinterpret_cast<const int8_t*>(ptr);
             for (int64_t r = 0; r < N; ++r) {
-                std::memcpy(raw_slice.data() + r * col_count, sp + r * K + col_start,
-                            static_cast<size_t>(col_count));
+                if (col_count > 0) {
+                    std::memcpy(raw_slice.data() + r * col_count, sp + r * K + col_start,
+                                static_cast<size_t>(col_count));
+                }
             }
             std::vector<float> sc, off;
-            if (!read_f32_slice0(key + "_scale", 0, N, sc) ||
-                static_cast<int64_t>(sc.size()) < N) return false;
-            bool has_off = has(key + "_offset") &&
-                           read_f32_slice0(key + "_offset", 0, N, off) &&
-                           static_cast<int64_t>(off.size()) >= N;
+            if (!read_f32_per_row_slice(key + "_scale", N, 0, N, sc) ||
+                static_cast<int64_t>(sc.size()) != N) return false;
+            bool has_off = has(key + "_offset");
+            if (has_off) {
+                if (!read_f32_per_row_slice(key + "_offset", N, 0, N, off) ||
+                    static_cast<int64_t>(off.size()) != N) return false;
+            }
             for (int64_t r = 0; r < N; ++r) {
                 float s = sc[static_cast<size_t>(r)];
                 float z = has_off ? off[static_cast<size_t>(r)] : 0.0f;
@@ -549,14 +629,17 @@ public:
         const uint8_t* ptr = nullptr;
         TensorMeta tm;
         if (!lookup(key, ptr, tm)) return false;
-        int64_t stride0 = 1;
-        for (size_t i = 1; i < tm.shape.size(); ++i) stride0 *= tm.shape[i];
-        int64_t cnt = (d0_count < 0) ? (tm.shape[0] - d0_start) : d0_count;
+        size_t eb = (tm.dtype == "F32") ? 4 : (tm.dtype == "BF16" ? 2 : 0);
+        if (eb == 0) return false;
+        int64_t cnt = 0, stride0 = 0;
+        if (!validate_slice0(tm, d0_start, d0_count, eb, cnt, stride0)) return false;
         int64_t n_elems = cnt * stride0;
         dst.resize(static_cast<size_t>(n_elems));
         if (tm.dtype == "F32") {
-            std::memcpy(dst.data(), ptr + static_cast<size_t>(d0_start * stride0) * 4,
-                        static_cast<size_t>(n_elems) * 4);
+            if (n_elems > 0) {
+                std::memcpy(dst.data(), ptr + static_cast<size_t>(d0_start * stride0) * 4,
+                            static_cast<size_t>(n_elems) * 4);
+            }
             return true;
         }
         if (tm.dtype == "BF16") {

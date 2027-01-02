@@ -997,11 +997,15 @@ public:
 
         if (is_prequant_w8a8) {
             // ModelSlim W8A8_DYNAMIC: load pre-quantized INT8 weights + FP32 scales directly!
-            // Verify symmetric zero offset on expert weights (asymmetric non-zero offsets unsupported).
-            auto check_zero_off = [&](const std::string& ok_key) {
+            // Verify exact 2D shapes, 1 finite scale/row, and symmetric zero finite offset.
+            auto check_zero_off = [&](const std::string& ok_key, int32_t exp_rows) {
                 if (!repo.has(ok_key)) return;
                 std::vector<float> ov;
-                if (!repo.read_f32_slice0(ok_key, 0, -1, ov)) std::exit(2);
+                if (!repo.read_f32_per_row_slice(ok_key, exp_rows, 0, exp_rows, ov)) {
+                    std::fprintf(stderr, "[qwen4_engine][rank=%d] FATAL invalid weight_offset in %s\n",
+                                 rank, ok_key.c_str());
+                    std::exit(2);
+                }
                 for (float v : ov) {
                     if (v != 0.0f) {
                         std::fprintf(stderr, "[qwen4_engine][rank=%d] FATAL non-zero weight_offset in %s\n",
@@ -1021,12 +1025,12 @@ public:
             std::vector<float> h_w13_sc(static_cast<size_t>(e_per_rank) * (2 * I));
             for (int32_t e = 0; e < e_per_rank; ++e) {
                 std::string ep = prefix + "experts." + std::to_string(e_lo + e) + ".";
-                if (!repo.read_i8_slice0(ep + "gate_proj.weight", 0, -1, eg) || eg.size() != half_bytes) std::exit(2);
-                if (!repo.read_i8_slice0(ep + "up_proj.weight", 0, -1, eu) || eu.size() != half_bytes) std::exit(2);
-                if (!repo.read_f32_slice0(ep + "gate_proj.weight_scale", 0, I, sg) || sg.size() != static_cast<size_t>(I)) std::exit(2);
-                if (!repo.read_f32_slice0(ep + "up_proj.weight_scale", 0, I, su) || su.size() != static_cast<size_t>(I)) std::exit(2);
-                check_zero_off(ep + "gate_proj.weight_offset");
-                check_zero_off(ep + "up_proj.weight_offset");
+                if (!repo.read_i8_2d(ep + "gate_proj.weight", I, H, eg)) std::exit(2);
+                if (!repo.read_i8_2d(ep + "up_proj.weight", I, H, eu)) std::exit(2);
+                if (!repo.read_f32_per_row_slice(ep + "gate_proj.weight_scale", I, 0, I, sg)) std::exit(2);
+                if (!repo.read_f32_per_row_slice(ep + "up_proj.weight_scale", I, 0, I, su)) std::exit(2);
+                check_zero_off(ep + "gate_proj.weight_offset", I);
+                check_zero_off(ep + "up_proj.weight_offset", I);
                 size_t off = static_cast<size_t>(e) * 2 * half_bytes;
                 std::memcpy(h_w13.data() + off, eg.data(), half_bytes);
                 std::memcpy(h_w13.data() + off + half_bytes, eu.data(), half_bytes);
@@ -1061,9 +1065,9 @@ public:
             std::vector<float> h_w2_sc(static_cast<size_t>(e_per_rank) * H);
             for (int32_t e = 0; e < e_per_rank; ++e) {
                 std::string ep = prefix + "experts." + std::to_string(e_lo + e) + ".";
-                if (!repo.read_i8_slice0(ep + "down_proj.weight", 0, -1, ed) || ed.size() != e_bytes) std::exit(2);
-                if (!repo.read_f32_slice0(ep + "down_proj.weight_scale", 0, H, sd) || sd.size() != static_cast<size_t>(H)) std::exit(2);
-                check_zero_off(ep + "down_proj.weight_offset");
+                if (!repo.read_i8_2d(ep + "down_proj.weight", H, I, ed)) std::exit(2);
+                if (!repo.read_f32_per_row_slice(ep + "down_proj.weight_scale", H, 0, H, sd)) std::exit(2);
+                check_zero_off(ep + "down_proj.weight_offset", H);
                 std::memcpy(h_w2.data() + static_cast<size_t>(e) * e_bytes, ed.data(), e_bytes);
                 std::memcpy(h_w2_sc.data() + static_cast<size_t>(e) * H, sd.data(), static_cast<size_t>(H) * 4);
             }
