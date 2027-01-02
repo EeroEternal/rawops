@@ -214,6 +214,94 @@ int32_t rawops_910c_moe_w4a8(
     float swiglu_limit,
     int32_t max_aic,
     void* stream);
+
+// Standalone Cube-accelerated MIX_AIC_1_2 Qwen4 kernels (GDN prefill, QSA Block-4 Indexer
+// scoring, QSA Paged GQA & Sparse Attention) exported via rawops_910c_q4_cube_static
+// (ABI v5 extension) for zero-conflict embedding into external runtimes.
+//
+// Common caller contract:
+//   - ws must be 64-byte aligned device memory.
+//   - effective_cap = (max_aic > 0 && max_aic <= build_aic) ? max_aic : build_aic
+//     (where build_aic is 24 on 910C and 20 on 910B3/B4; max_aic == 0 uses build_aic).
+//     Safe workspace upper bound across all 3 ops is effective_cap * 384 KiB
+//     (9 MiB on 910C, 7.5 MiB on 910B4).
+//   - Returns 0 on success, -1 on invalid arguments or launch error, -2 if ws_bytes is
+//     smaller than grid * per_aic_ws (384 KiB GDN / 128 KiB Indexer / 192 KiB QSA).
+//
+// 1) GDN chunkwise WY prefill:
+//   - Updates FP32 ssm_states in-place and writes BF16 y_raw [num_rows, n_v, 128].
+//   - Caller runs its own gated RMSNorm epilogue on y_raw -> out_bf16.
+int32_t rawops_910c_gdn_prefill_cube(
+    const void* qkv_conv,
+    const void* qkvzba,
+    void* ssm_states,
+    const void* a_log,
+    const void* dt_bias,
+    void* y_raw,
+    const void* qsl_i32,
+    const void* req_slots_i32,
+    const void* positions_i32,
+    void* ws,
+    uint64_t ws_bytes,
+    int32_t num_seqs,
+    int32_t n_k,
+    int32_t n_v,
+    int32_t conv_dim,
+    int32_t proj_dim,
+    int32_t max_aic,
+    void* stream);
+
+// 2) QSA Block-4 sparse indexer scoring:
+//   - Writes FP32 scores_f32 [num_rows, max_blks] (masked blocks = -1e30f).
+//   - Does NOT perform top-k selection; caller runs its own top-k kernel on scores_f32.
+int32_t rawops_910c_qsa_idx_score_cube(
+    const void* idx_q,
+    const void* idx_k_comp,
+    const void* block_table_i32,
+    const void* positions_i32,
+    const void* tok_to_seq_i32,
+    void* scores_f32,
+    void* ws,
+    uint64_t ws_bytes,
+    int32_t num_rows,
+    int32_t max_pages,
+    int32_t max_blks,
+    int32_t group_q,
+    int32_t max_aic,
+    void* stream);
+
+// 3) QSA Paged GQA & Block-4 Sparse Attention (head_dim = 256):
+//   - num_splits == 1: writes final gated BF16 out_bf16 [num_rows, Hq, 256] directly
+//     (part_o_f32/part_m_f32/part_l_f32 may be NULL).
+//   - num_splits > 1: writes split partials only:
+//       part_o_f32 [num_rows, num_splits, Hq, 256],
+//       part_m_f32 [num_rows, num_splits, Hq],
+//       part_l_f32 [num_rows, num_splits, Hq];
+//     caller must invoke its own split-K reduce + sigmoid gate epilogue -> out_bf16.
+int32_t rawops_910c_qsa_paged_gqa_cube(
+    const void* q,
+    const void* gate,
+    const void* k_cache,
+    const void* v_cache,
+    const void* block_table_i32,
+    const void* positions_i32,
+    const void* tok_to_seq_i32,
+    const void* sparse_blks_i32,
+    void* part_o_f32,
+    void* part_m_f32,
+    void* part_l_f32,
+    void* out_bf16,
+    void* ws,
+    uint64_t ws_bytes,
+    int32_t num_rows,
+    int32_t Hq,
+    int32_t max_pages,
+    int32_t max_sparse_blks,
+    int32_t num_splits,
+    int32_t group_q,
+    float sm_scale,
+    int32_t max_aic,
+    void* stream);
 #ifdef __cplusplus
 }
 #endif
