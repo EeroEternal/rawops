@@ -61,6 +61,8 @@ ascendc_library(rawops_910c_kernels STATIC
     src/raw_aiv_moe.cpp
     src/raw_cube_moe_pf.cpp
     src/raw_aiv_moe_pf.cpp
+    src/raw_cube_moe_w4a8.cpp
+    src/raw_aiv_moe_w4a8.cpp
     src/raw_910c_probe.cpp
     src/raw_910c_p2p.cpp
 )
@@ -184,6 +186,24 @@ if(RAWOPS_BUILD_QWEN4)
         ${CMAKE_DL_LIBS}
     )
     target_compile_options(rawops_910c_test_moe_pf PRIVATE -O3)
+
+    add_executable(rawops_910c_test_moe_w4a8 src/test_moe_w4a8_910c.cpp)
+    target_include_directories(rawops_910c_test_moe_w4a8 PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        ${ASCEND_CANN_PACKAGE_PATH}/include
+        ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/include
+    )
+    target_link_directories(rawops_910c_test_moe_w4a8 PRIVATE
+        ${ASCEND_CANN_PACKAGE_PATH}/lib64
+        ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/lib64
+    )
+    target_link_libraries(rawops_910c_test_moe_w4a8 PRIVATE
+        rawops_910c
+        ascendcl
+        runtime
+        ${CMAKE_DL_LIBS}
+    )
+    target_compile_options(rawops_910c_test_moe_w4a8 PRIVATE -O3)
 
     add_executable(rawops_910c_test_idx_cube src/test_idx_cube_910c.cpp)
     target_include_directories(rawops_910c_test_idx_cube PRIVATE

@@ -72,6 +72,11 @@
 #include "aclrtlaunch_raw_910c_cube_moe_w8a8_gmm_pf_k128_s8.h"
 #include "aclrtlaunch_raw_910c_cube_moe_w8a8_gmm_pf_k256_s4.h"
 #include "aclrtlaunch_raw_910c_cube_moe_w8a8_gmm_pf_k128_s4.h"
+#include "aclrtlaunch_raw_910c_aiv_moe_w4a8_route.h"
+#include "aclrtlaunch_raw_910c_aiv_moe_w4a8_quant_zz.h"
+#include "aclrtlaunch_raw_910c_aiv_moe_w4a8_swiglu_quant_zz.h"
+#include "aclrtlaunch_raw_910c_aiv_moe_w4a8_dequant_reduce_shared.h"
+#include "aclrtlaunch_raw_910c_cube_moe_w4a8_gmm_k256.h"
 #include "aclrtlaunch_raw_910c_aiv_noop.h"
 #include "aclrtlaunch_raw_910c_aic_noop.h"
 #include "aclrtlaunch_raw_910c_mix_noop.h"
@@ -909,6 +914,110 @@ int32_t rawops_910c_moe_w8a8(
     return (err == ACL_SUCCESS) ? 0 : -1;
 }
 
+int32_t rawops_910c_moe_w4a8(
+    const void* x,
+    const void* topk_ids,
+    const void* topk_w,
+    const void* shared_partial,
+    const void* shared_gate,
+    const void* w13_nz,
+    const void* w13_sc,
+    const void* w2_nz,
+    const void* w2_sc,
+    void* num_act,
+    void* slot_eid,
+    void* slot_cnt,
+    void* slot_xsc,
+    void* tok_map,
+    void* a13_zz,
+    void* c13_i32,
+    void* a2_zz,
+    void* a2_sc,
+    void* c2_i32,
+    void* out,
+    int32_t T,
+    int32_t H,
+    int32_t I,
+    int32_t e_lo,
+    int32_t E_loc,
+    int32_t top_k,
+    int32_t max_slots,
+    int32_t scale_planes,
+    int32_t has_shared,
+    float swiglu_limit,
+    int32_t max_aic,
+    void* stream)
+{
+    if (!x || !topk_ids || !topk_w || !w13_nz || !w13_sc || !w2_nz || !w2_sc ||
+        !num_act || !slot_eid || !slot_cnt || !slot_xsc || !tok_map ||
+        !a13_zz || !c13_i32 || !a2_zz || !a2_sc || !c2_i32 || !out) {
+        return -1;
+    }
+    if (has_shared != 0 && (!shared_partial || !shared_gate)) return -1;
+    if (T <= 0 || T > 128 || E_loc <= 0 || E_loc > 128 || top_k <= 0 || top_k > 16) return -1;
+    if (H <= 0 || H > 5120 || (H & 255) != 0) return -1;
+    if (I <= 0 || I > 2560 || (I & 255) != 0) return -1;
+    if (scale_planes != 1 && scale_planes != 2) return -1;
+    if (max_slots < 256 || max_slots > 1024 || (max_slots & 7) != 0) return -1;
+    if (max_aic < 0) return -1;
+
+    int64_t n_hits = static_cast<int64_t>(T) * static_cast<int64_t>(top_k);
+    int64_t worst_slots = std::min<int64_t>(
+        n_hits, static_cast<int64_t>(E_loc) + (n_hits - 1) / 8);
+    if (static_cast<int64_t>(max_slots) < worst_slots) return -1;
+
+    int32_t cap = (max_aic > 0) ? std::min(max_aic, kDefaultAic) : kDefaultAic;
+    uint32_t aic_grid = static_cast<uint32_t>(cap);
+    uint32_t aiv_grid = static_cast<uint32_t>(cap * 2);
+    auto st = reinterpret_cast<aclrtStream>(stream);
+
+    void* x_m    = const_cast<void*>(x);
+    void* tids_m = const_cast<void*>(topk_ids);
+    void* tw_m   = const_cast<void*>(topk_w);
+    void* shp_m  = const_cast<void*>(shared_partial);
+    void* shg_m  = const_cast<void*>(shared_gate);
+    void* w13_m  = const_cast<void*>(w13_nz);
+    void* w13s_m = const_cast<void*>(w13_sc);
+    void* w2_m   = const_cast<void*>(w2_nz);
+    void* w2s_m  = const_cast<void*>(w2_sc);
+
+    aclError err = ACL_SUCCESS;
+    err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_aiv_moe_w4a8_route)(
+        1u, st,
+        tids_m, num_act, slot_eid, slot_cnt, tok_map, c13_i32,
+        T, e_lo, E_loc, top_k, max_slots));
+    if (err != ACL_SUCCESS) return -1;
+
+    err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_aiv_moe_w4a8_quant_zz)(
+        aiv_grid, st,
+        x_m, num_act, slot_cnt, c13_i32, slot_xsc, a13_zz,
+        H, max_slots, scale_planes));
+    if (err != ACL_SUCCESS) return -1;
+
+    err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_moe_w4a8_gmm_k256)(
+        aic_grid, st, num_act, slot_eid, a13_zz, w13_m, c13_i32, 2 * I, H, max_slots));
+    if (err != ACL_SUCCESS) return -1;
+
+    err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_aiv_moe_w4a8_swiglu_quant_zz)(
+        aiv_grid, st,
+        num_act, slot_eid, slot_cnt, slot_xsc, w13s_m, c13_i32, a2_zz, a2_sc,
+        I, max_slots, scale_planes, swiglu_limit));
+    if (err != ACL_SUCCESS) return -1;
+
+    err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_cube_moe_w4a8_gmm_k256)(
+        aic_grid, st, num_act, slot_eid, a2_zz, w2_m, c2_i32, H, I, max_slots));
+    if (err != ACL_SUCCESS) return -1;
+
+    int32_t total_htasks = T * (H / 256);
+    uint32_t k5_grid = static_cast<uint32_t>(
+        total_htasks < static_cast<int32_t>(aiv_grid) ? total_htasks : static_cast<int32_t>(aiv_grid));
+    err = static_cast<aclError>(ACLRT_LAUNCH_KERNEL(raw_910c_aiv_moe_w4a8_dequant_reduce_shared)(
+        k5_grid, st,
+        num_act, slot_eid, a2_sc, tok_map, tw_m, w2s_m, c2_i32, shp_m, shg_m, out,
+        T, H, top_k, max_slots, scale_planes, has_shared));
+    return (err == ACL_SUCCESS) ? 0 : -1;
+}
+
 // ============================================================================
 // Unified Cross-SoC Descriptor C-ABI v5 (<= 2 pointer args, ftlc -fdlopen ready)
 // ============================================================================
@@ -925,7 +1034,7 @@ int32_t rawops_get_info(rawops_info_t* out) {
     out->capabilities = RAWOPS_CAP_PROBE | RAWOPS_CAP_GEMM_BF16 |
                         RAWOPS_CAP_GEMM_NZ | RAWOPS_CAP_HC_DOWN |
                         RAWOPS_CAP_MOE_W8A8 | RAWOPS_CAP_P2P_AR_HC_RMSNORM |
-                        RAWOPS_CAP_MOE_W8A8_PREFILL;
+                        RAWOPS_CAP_MOE_W8A8_PREFILL | RAWOPS_CAP_MOE_W4A8;
     out->reserved     = 0;
     std::strncpy(out->soc_name, RAWOPS_BUILD_SOC_NAME, sizeof(out->soc_name) - 1);
     out->soc_name[sizeof(out->soc_name) - 1] = '\0';
@@ -999,6 +1108,20 @@ int32_t rawops_moe_w8a8(const rawops_moe_w8a8_desc_t* d, void* stream) {
         d->a13_zz, d->c13_i32, d->a2_zz, d->a2_sc, d->c2_i32, d->out,
         d->T, d->H, d->I, d->e_lo, d->E_loc, d->top_k, d->max_slots,
         has_shared, d->max_aic, stream);
+}
+
+int32_t rawops_moe_w4a8(const rawops_moe_w4a8_desc_t* d, void* stream) {
+    if (!d || d->struct_size < sizeof(rawops_moe_w4a8_desc_t)) return -1;
+    if ((d->flags & ~(RAWOPS_MOE_HAS_SHARED | RAWOPS_MOE_W4A8_SCALE_BIAS)) != 0u) return -1;
+    int32_t has_shared   = (d->flags & RAWOPS_MOE_HAS_SHARED) ? 1 : 0;
+    int32_t scale_planes = (d->flags & RAWOPS_MOE_W4A8_SCALE_BIAS) ? 2 : 1;
+    return rawops_910c_moe_w4a8(
+        d->x, d->topk_ids, d->topk_w, d->shared_partial, d->shared_gate,
+        d->w13_nz, d->w13_sc, d->w2_nz, d->w2_sc,
+        d->num_act, d->slot_eid, d->slot_cnt, d->slot_xsc, d->tok_map,
+        d->a13_zz, d->c13_i32, d->a2_zz, d->a2_sc, d->c2_i32, d->out,
+        d->T, d->H, d->I, d->e_lo, d->E_loc, d->top_k, d->max_slots,
+        scale_planes, has_shared, d->swiglu_limit, d->max_aic, stream);
 }
 
 int32_t rawops_p2p_ar_hc_rmsnorm(const rawops_p2p_ar_hc_rmsnorm_desc_t* d, void* stream) {

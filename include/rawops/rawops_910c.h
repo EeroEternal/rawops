@@ -169,6 +169,51 @@ int32_t rawops_910c_moe_w8a8(
     int32_t has_shared,
     int32_t max_aic,
     void* stream);
+
+// ABI v5: Zero-SyncAll pure separate AIV_ONLY + AIC_ONLY W4A8 bit-split Cube MoE engine
+// on Ascend 910C & 910B4. Packs 8 tokens per 16-row INT4 Cube slot (rows 0..7=hi_s4, 8..15=lo_s4).
+// Supports both scale_planes=1 (online symmetric W4A8, qmax=119, shift=0) and scale_planes=2
+// (ModelSlim W4A8 with scale_bias=8*scale*sum(W), qmax=127, shift=8), optional clamped SwiGLU
+// (swiglu_limit > 0), and optional fused shared expert (has_shared != 0).
+// Constraints:
+//   1 <= T <= 128, 1 <= top_k <= 16, 1 <= E_loc <= 128,
+//   H % 256 == 0 (H <= 5120), I % 256 == 0 (I <= 2560), scale_planes in {1, 2},
+//   256 <= max_slots <= 1024, (max_slots & 7) == 0,
+//   max_slots >= min(T * top_k, E_loc + (T * top_k - 1) / 8),
+//   max_aic >= 0 (0 defaults to target build AIC count, clamped to it).
+int32_t rawops_910c_moe_w4a8(
+    const void* x,
+    const void* topk_ids,
+    const void* topk_w,
+    const void* shared_partial,
+    const void* shared_gate,
+    const void* w13_nz,
+    const void* w13_sc,
+    const void* w2_nz,
+    const void* w2_sc,
+    void* num_act,
+    void* slot_eid,
+    void* slot_cnt,
+    void* slot_xsc,
+    void* tok_map,
+    void* a13_zz,
+    void* c13_i32,
+    void* a2_zz,
+    void* a2_sc,
+    void* c2_i32,
+    void* out,
+    int32_t T,
+    int32_t H,
+    int32_t I,
+    int32_t e_lo,
+    int32_t E_loc,
+    int32_t top_k,
+    int32_t max_slots,
+    int32_t scale_planes,
+    int32_t has_shared,
+    float swiglu_limit,
+    int32_t max_aic,
+    void* stream);
 #ifdef __cplusplus
 }
 #endif
