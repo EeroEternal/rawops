@@ -1,18 +1,22 @@
-// Zero-Python, Zero-PyTorch, Zero-HCCL Native 8-Card C++23 DeepSeek-V4.1-Flash W4A8 Runner
+// Zero-Python, Zero-PyTorch, Zero-HCCL Native C++23 DeepSeek-V4.1-Flash W4A8
+// Layer-0 Parity Harness & Composite Operator Microbenchmark.
 //
-// Features:
-//   1. Loads REAL ModelSlim W4A8 checkpoint weights directly via mmap (`host/dsv41_w4a8_loader.hpp`)
-//      on all `world_size` NPUs in parallel (48 local experts/rank x 8 = all 384 experts).
-//   2. Verifies REAL Layer-0 ModelSlim W4A8 expert numerical parity (`rawops_moe_w4a8` vs exact
-//      CPU reference) at T=1 (decode) and T=6 (DSpark K=5 verify).
-//   3. Captures & replays full 40-layer 8-card DeepSeek-V4.1-Flash W4A8 decode/verify step inside
-//      per-rank ACLGraphs with direct hardware HCCS P2P AllReduce (zero HCCL):
-//        Per layer: MLA (wq_a, wq_b, wkv, wo_a, wo_b) + HCCS P2P AR#1 (T*5120)
-//                 + Router + Shared Expert (w13, w2) + Cube W4A8 MoE (384E EP8, H=5120, I=2304, top_k=6, lim=10.0)
-//                 + HCCS P2P AR#2 (T*5120)
+// Scope (explicitly a composite operator microbenchmark, NOT a full end-to-end decoder):
+//   1. When `--model-dir` is given, loads REAL Layer-0 ModelSlim W4A8 experts directly via mmap
+//      (`host/dsv41_w4a8_loader.hpp`) across all `world_size` NPUs (`E_loc` experts/rank) and
+//      verifies `rawops_moe_w4a8` numerical parity vs exact CPU reference on rank 0 (`[0, E_loc)`)
+//      at T=1 and T=6.
+//   2. Captures (when `--graph 1`) & replays a `layers`-iteration composite operator loop per rank:
+//        Per iter: synthetic BF16 NZ MLA projections (wq_a, wq_b, wkv, wo_a, wo_b)
+//                + HCCS P2P BF16 AllReduce #1 ([2*T, H/2])
+//                + synthetic BF16 NZ Router + Shared Expert projections (w13, w2)
+//                + Cube W4A8 MoE (rotating 4-slot copies of Layer-0/synthetic W4A8 experts, preset routing)
+//                + HCCS P2P BF16 AllReduce #2 ([2*T, H/2])
+//      Fixed input `x` is read each iteration; KV-cache/MLA attention, real top-k routing,
+//      shared-expert activation/gating, and inter-layer residual propagation are NOT included.
 //
 // Usage:
-//   ./dsv41_runner --lib ./librawops_qwen4_910c.so --world 8 --model-dir /path/to/DeepSeek-V4.1-Flash-1017-w4a8
+//   ./dsv41_runner --lib ./librawops_qwen4_910c.so [--model-dir /path/to/w4a8] [--world 8] [--layers 40] [--graph 1]
 
 #include "ascend_dl.hpp"
 #include "dsv41_w4a8_loader.hpp"
@@ -28,6 +32,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 using namespace rawops_host;
@@ -38,7 +43,7 @@ namespace {
 inline void acl_check(aclError rc, const char* what, int rank = -1) {
     if (rc != ACL_SUCCESS) {
         std::fprintf(stderr, "[FATAL][rank=%d] %s failed with aclError=%d\n", rank, what, rc);
-        std::exit(2);
+        _exit(2);
     }
 }
 
@@ -124,13 +129,14 @@ int main(int argc, char** argv) {
     const char* model_dir = nullptr;
     int world_size = 8;
     int layers = 40;
+    bool layers_override = false;
     bool use_graph = true;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--lib") == 0 && i + 1 < argc) lib_path = argv[++i];
         else if (std::strcmp(argv[i], "--model-dir") == 0 && i + 1 < argc) model_dir = argv[++i];
         else if (std::strcmp(argv[i], "--world") == 0 && i + 1 < argc) world_size = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--layers") == 0 && i + 1 < argc) layers = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--layers") == 0 && i + 1 < argc) { layers = std::atoi(argv[++i]); layers_override = true; }
         else if (std::strcmp(argv[i], "--graph") == 0 && i + 1 < argc) use_graph = (std::atoi(argv[++i]) != 0);
     }
     if (!lib_path) {
@@ -144,12 +150,15 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[dsv41_runner] FATAL failed to parse %s/config.json\n", model_dir);
             return 1;
         }
-        layers = cfg.num_hidden_layers;
+        if (!layers_override) layers = cfg.num_hidden_layers;
     }
 
     AscendRT rt;
     if (!rt.init()) return 1;
     acl_check(rt.aclInit(nullptr), "aclInit");
+
+    uint32_t dev_cnt = 0;
+    acl_check(rt.aclrtGetDeviceCount(&dev_cnt), "aclrtGetDeviceCount");
 
     RawOpsLib ops;
     if (!ops.load(lib_path)) return 1;
@@ -168,26 +177,69 @@ int main(int argc, char** argv) {
     const int32_t H = cfg.hidden_size;            // 5120
     const int32_t I = cfg.moe_intermediate_size;  // 2304
     const int32_t E_tot = cfg.n_routed_experts;   // 384
-    if (world_size <= 0 || world_size > 16 || layers <= 0 ||
-        (E_tot % world_size) != 0 || (32768 % world_size) != 0 || (8192 % world_size) != 0) {
-        std::fprintf(stderr, "[dsv41_runner] FATAL invalid --world=%d or --layers=%d for E_tot=%d\n",
-                     world_size, layers, E_tot);
-        return 1;
-    }
-    const int32_t E_loc = E_tot / world_size;     // 48
     const int32_t top_k = cfg.num_experts_per_tok;// 6
+    const int64_t qb_total = static_cast<int64_t>(cfg.num_attention_heads) * cfg.head_dim;  // 32768
+    const int64_t oa_total = static_cast<int64_t>(cfg.o_lora_rank) * cfg.o_groups;          // 8192
+    const std::vector<int32_t> bench_Ts = {1, 6, 8, 16, 32, 48};
+    const int32_t max_bench_T = 48;
     const int32_t max_T = 64;
     const int32_t max_slots = 256;
-    const int32_t qb_n = 32768 / world_size;      // 4096
-    const int32_t oa_n = 8192 / world_size;       // 1024
-    const int32_t o_in_k = qb_n;
-    const int32_t sh_i = (I / world_size + 15) & ~15; // 288
 
-    std::printf("=== Native C++23 DeepSeek-V4.1-Flash W4A8 Runner (Zero-Python / Zero-HCCL) ===\n");
+    if (world_size <= 0 || world_size > 8 || static_cast<uint32_t>(world_size) > dev_cnt || layers <= 0) {
+        std::fprintf(stderr, "[dsv41_runner] FATAL invalid --world=%d (supported 1..8, devices=%u) or --layers=%d\n",
+                     world_size, dev_cnt, layers);
+        return 1;
+    }
+    if (E_tot <= 0 || (E_tot % world_size) != 0 || (E_tot & 15) != 0) {
+        std::fprintf(stderr, "[dsv41_runner] FATAL unsupported E_tot=%d for world=%d\n", E_tot, world_size);
+        return 1;
+    }
+    const int32_t E_loc = E_tot / world_size;
+    if (E_loc <= 0 || E_loc > 128 || top_k <= 0 || top_k > 16) {
+        std::fprintf(stderr, "[dsv41_runner] FATAL unsupported E_loc=%d (max 128) or top_k=%d (max 16)\n",
+                     E_loc, top_k);
+        return 1;
+    }
+    if (H <= 0 || H > 5120 || (H & 255) != 0 || I <= 0 || I > 2560 || (I & 255) != 0) {
+        std::fprintf(stderr, "[dsv41_runner] FATAL unsupported W4A8 H=%d (<=5120, %%256==0) or I=%d (<=2560, %%256==0)\n",
+                     H, I);
+        return 1;
+    }
+    if (cfg.q_lora_rank <= 0 || (cfg.q_lora_rank & 15) != 0 ||
+        cfg.head_dim <= 0 || (cfg.head_dim & 15) != 0 ||
+        qb_total <= 0 || (qb_total % world_size) != 0 || ((qb_total / world_size) & 15) != 0 ||
+        oa_total <= 0 || (oa_total % world_size) != 0 || ((oa_total / world_size) & 15) != 0) {
+        std::fprintf(stderr, "[dsv41_runner] FATAL unsupported MLA dims for world=%d (q_lora=%d head_dim=%d qb_tot=%lld oa_tot=%lld)\n",
+                     world_size, cfg.q_lora_rank, cfg.head_dim, (long long)qb_total, (long long)oa_total);
+        return 1;
+    }
+    const int32_t qb_n = static_cast<int32_t>(qb_total / world_size);
+    const int32_t oa_n = static_cast<int32_t>(oa_total / world_size);
+    const int32_t o_in_k = qb_n;
+    const int32_t sh_i = (I / world_size + 15) & ~15;
+    if (sh_i <= 0 || (sh_i & 15) != 0) {
+        std::fprintf(stderr, "[dsv41_runner] FATAL invalid sh_i=%d\n", sh_i);
+        return 1;
+    }
+    if (world_size > 1) {
+        if (!rt.aclrtDeviceCanAccessPeer || !rt.aclrtDeviceEnablePeerAccess) {
+            std::fprintf(stderr, "[dsv41_runner] FATAL multi-rank P2P requires aclrtDeviceCanAccessPeer/aclrtDeviceEnablePeerAccess\n");
+            return 1;
+        }
+        const int64_t ar_bytes = static_cast<int64_t>(world_size) * (2LL * max_bench_T) * (H / 2) * 2LL;
+        if (ar_bytes > static_cast<int64_t>(RAWOPS_P2P_DATA_SLOT_BYTES)) {
+            std::fprintf(stderr, "[dsv41_runner] FATAL P2P AR payload %lld bytes exceeds RAWOPS_P2P_DATA_SLOT_BYTES=%llu for world=%d max_T=%d H=%d\n",
+                         (long long)ar_bytes, (unsigned long long)RAWOPS_P2P_DATA_SLOT_BYTES, world_size, max_bench_T, H);
+            return 1;
+        }
+    }
+    const bool graph_active = use_graph && rt.has_graph();
+
+    std::printf("=== DeepSeek-V4.1 W4A8 Layer-0 Parity & Composite Op Microbenchmark (Zero-Python / Zero-HCCL) ===\n");
     std::printf("SoC=%s aic=%u aiv=%u world=%d layers=%d H=%d I=%d E=%d(E_loc=%d) top_k=%d lim=%.1f graph=%d model=%s\n",
                 info.soc_name, info.aic_cores, info.aiv_cores, world_size, layers,
-                H, I, E_tot, E_loc, top_k, cfg.swiglu_limit, use_graph ? 1 : 0,
-                model_dir ? model_dir : "<synthetic>");
+                H, I, E_tot, E_loc, top_k, cfg.swiglu_limit, graph_active ? 1 : 0,
+                (model_dir && model_dir[0]) ? model_dir : "<synthetic>");
 
     // Allocate & initialize all ranks in parallel
     std::vector<RankCtx> ctxs(static_cast<size_t>(world_size));
@@ -200,7 +252,6 @@ int main(int argc, char** argv) {
     const size_t w2_nz_bytes  = static_cast<size_t>(E_loc) * H * I / 2;
     const size_t w2_sc_bytes  = static_cast<size_t>(E_loc) * 2 * H * 4;
 
-    std::vector<int32_t> bench_Ts = {1, 6, 8, 16, 32, 48};
     std::vector<double> step_ms_results(bench_Ts.size(), 0.0);
 
     std::vector<std::thread> threads;
@@ -228,14 +279,18 @@ int main(int argc, char** argv) {
             c.peer_ptrs_dev = dalloc(16 * sizeof(uint64_t), true);
             peer_bufs[static_cast<size_t>(r)] = c.p2p_buf;
 
-            // Enable P2P mesh
+            // Enable P2P mesh (fail fast if any peer is unreachable or enable fails)
             bar.wait();
-            if (world_size > 1 && rt.aclrtDeviceEnablePeerAccess) {
+            if (world_size > 1) {
                 for (int p = 0; p < world_size; ++p) {
                     if (p == r) continue;
                     int32_t can = 0;
-                    if (rt.aclrtDeviceCanAccessPeer) rt.aclrtDeviceCanAccessPeer(&can, r, p);
-                    if (can) (void)rt.aclrtDeviceEnablePeerAccess(p, 0);
+                    acl_check(rt.aclrtDeviceCanAccessPeer(&can, r, p), "aclrtDeviceCanAccessPeer", r);
+                    if (!can) {
+                        std::fprintf(stderr, "[FATAL][rank=%d] P2P peer access unavailable to rank=%d\n", r, p);
+                        _exit(2);
+                    }
+                    acl_check(rt.aclrtDeviceEnablePeerAccess(p, 0), "aclrtDeviceEnablePeerAccess", r);
                 }
             }
             std::vector<uint64_t> ptrs_u64(16, 0);
@@ -276,11 +331,11 @@ int main(int argc, char** argv) {
                 st_loader::SafetensorsRepo repo;
                 if (!repo.open(model_dir)) {
                     std::fprintf(stderr, "[dsv41_runner][rank=%d] FATAL failed to open safetensors in %s\n", r, model_dir);
-                    std::exit(2);
+                    _exit(2);
                 }
                 if (!load_dsv41_layer_w4a8_experts(repo, 0, r * E_loc, E_loc, H, I, real_l0, (r == 0))) {
                     std::fprintf(stderr, "[dsv41_runner][rank=%d] FATAL failed to load Layer-0 ModelSlim W4A8 experts\n", r);
-                    std::exit(2);
+                    _exit(2);
                 }
                 loaded_real = true;
             } else {
@@ -424,9 +479,15 @@ int main(int argc, char** argv) {
             bar.wait();
 
             if (r == 0) {
-                std::printf("Loaded Layer-0 real W4A8 experts across %d ranks in %.2fs (48 experts/rank = 384 total)\n",
-                            world_size, c.load_s);
-                std::printf("\n--- Full %d-Layer 8-Card Zero-Python C++23 DeepSeek-V4.1 W4A8 ACLGraph Sweep ---\n", layers);
+                if (loaded_real) {
+                    std::printf("Loaded Layer-0 real W4A8 experts across %d ranks in %.2fs (%d experts/rank = %d total; parity checked on rank0 L0)\n",
+                                world_size, c.load_s, E_loc, E_tot);
+                } else {
+                    std::printf("Initialized synthetic W4A8 experts across %d ranks in %.2fs (%d experts/rank = %d total; parity skipped without --model-dir)\n",
+                                world_size, c.load_s, E_loc, E_tot);
+                }
+                std::printf("\n--- %d-Layer %d-Rank Composite Op Microbenchmark (mode=%s, fixed x, rotating L0 W4A8 + synthetic dense, no KV/attn/residual) ---\n",
+                            layers, world_size, graph_active ? "ACLGraph" : "Eager");
             }
 
             // Sweep token counts T = {1, 6, 8, 16, 32, 48}
@@ -443,7 +504,7 @@ int main(int argc, char** argv) {
                             gd.a = a; gd.b = b; gd.c = out_p;
                             gd.M = M; gd.N = N; gd.K = K;
                             gd.max_aic = static_cast<int32_t>(info.aic_cores);
-                            if (ops.gemm_bf16(&gd, c.stream) != 0) std::exit(3);
+                            if (ops.gemm_bf16(&gd, c.stream) != 0) _exit(3);
                         };
                         // 1. MLA Q/KV/O projections (NZ_NT weights)
                         run_gemm(c.x, c.w_qa[s], c.q_a, Tl, cfg.q_lora_rank, H);
@@ -464,7 +525,7 @@ int main(int argc, char** argv) {
                         ar.rank        = r;
                         ar.world_size  = world_size;
                         ar.max_aiv     = static_cast<int32_t>(info.aiv_cores);
-                        if (ops.q4_p2p_ar_bf16(&ar, c.stream) != 0) std::exit(3);
+                        if (ops.q4_p2p_ar_bf16(&ar, c.stream) != 0) _exit(3);
 
                         // 3. Router + Shared Expert + Real Zero-SyncAll Cube W4A8 MoE
                         run_gemm(c.ar_out, c.w_rtr[s], c.router_out, Tl, E_tot, H);
@@ -501,16 +562,16 @@ int main(int argc, char** argv) {
                         md.max_slots    = max_slots;
                         md.max_aic      = static_cast<int32_t>(info.aic_cores);
                         md.swiglu_limit = cfg.swiglu_limit;
-                        if (ops.moe_w4a8(&md, c.stream) != 0) std::exit(3);
+                        if (ops.moe_w4a8(&md, c.stream) != 0) _exit(3);
 
                         // 4. HCCS P2P AllReduce #2: [Tl, 5120] == [2*Tl, 2560] BF16
                         ar.local_in = c.moe_out;
-                        if (ops.q4_p2p_ar_bf16(&ar, c.stream) != 0) std::exit(3);
+                        if (ops.q4_p2p_ar_bf16(&ar, c.stream) != 0) _exit(3);
                     }
                 };
 
                 aclmdlRI graph = nullptr;
-                bool g_on = use_graph && rt.has_graph();
+                bool g_on = graph_active;
                 if (g_on) {
                     acl_check(rt.aclmdlRICaptureBegin(c.stream, ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL), "cap begin", r);
                     emit_step();
@@ -550,13 +611,8 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "[dsv41_runner] FAIL non-finite output (%lld) at T=%d\n", (long long)nf, Tl);
                     }
                     step_ms_results[ti] = ms;
-                    const char* note = "";
-                    if (Tl == 1) note = " (c=1 base decode)";
-                    else if (Tl == 6) note = " (c=1 DSpark K=5 verify)";
-                    else if (Tl == 8) note = " (c=8 base decode)";
-                    else if (Tl == 48) note = " (c=8 DSpark K=5 verify)";
-                    std::printf("  T=%2d : 40L step = %6.2f ms  |  raw_tok/s = %7.1f  (nonfinite=%lld)%s\n",
-                                Tl, ms, (1000.0 * Tl) / ms, (long long)nf, note);
+                    std::printf("  T=%2d : %d-iter composite = %6.2f ms  |  T/ms*1000 = %7.1f  (nonfinite=%lld)\n",
+                                Tl, layers, ms, (1000.0 * Tl) / ms, (long long)nf);
                 }
                 if (graph) acl_check(rt.aclmdlRIDestroy(graph), "destroy graph", r);
                 bar.wait();

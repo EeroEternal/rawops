@@ -4,6 +4,7 @@
 
 #include "dsv41_w4a8_loader.hpp"
 
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -91,6 +92,9 @@ int main() {
         }
     }
     std::vector<float> sc(N), off_z(N, 0.0f), off_nz(N, 1.0f), sb1(N), sb16(N * 16), sb_bad(N, 999.0f);
+    std::vector<float> sb_sum_ovf(N * 2, FLT_MAX * 0.75f);  // each finite, sum overflows float to +inf
+    std::vector<float> sc_huge(N, FLT_MAX * 0.5f);          // finite, but sum(W)*scale*8 overflows float to +inf
+    std::vector<int8_t> packed_ones((N / 2) * K, 0x11);     // all +1 nibbles -> non-zero row sum = K = 256
     for (int32_t r = 0; r < N; ++r) {
         sc[r] = 0.01f + 0.0001f * r;
         int32_t wsum = 0;
@@ -125,6 +129,16 @@ int main() {
         {"bad_off.weight_scale", "F32", {N, 1}, to_b(sc)},
         {"bad_off.weight_offset", "F32", {N, 1}, to_b(off_nz)},
         {"bad_off.scale_bias", "F32", {N, 1}, to_b(sb1)},
+
+        {"bad_sum_ovf.weight", "I8", {N / 2, K}, to_b(packed_ones)},
+        {"bad_sum_ovf.weight_scale", "F32", {N, 1}, to_b(sc)},
+        {"bad_sum_ovf.weight_offset", "F32", {N, 1}, to_b(off_z)},
+        {"bad_sum_ovf.scale_bias", "F32", {N, 2}, to_b(sb_sum_ovf)},
+
+        {"bad_exp_ovf.weight", "I8", {N / 2, K}, to_b(packed_ones)},
+        {"bad_exp_ovf.weight_scale", "F32", {N, 1}, to_b(sc_huge)},
+        {"bad_exp_ovf.weight_offset", "F32", {N, 1}, to_b(off_z)},
+        {"bad_exp_ovf.scale_bias", "F32", {N, 1}, to_b(sc_huge)},
     };
     CHECK(write_repo(dir, blobs), "write_repo");
 
@@ -149,12 +163,14 @@ int main() {
     CHECK(!dsv41_native::unpack_modelslim_w4a8_matrix(repo, "bad_bias", N, K, w_out, s_out, b_out), "bad scale_bias rejected");
     CHECK(!dsv41_native::unpack_modelslim_w4a8_matrix(repo, "bad_off", N, K, w_out, s_out, b_out), "non-zero offset rejected");
     CHECK(!dsv41_native::unpack_modelslim_w4a8_matrix(repo, "layers.0.ffn.experts.0.w1", N / 2, K, w_out, s_out, b_out), "wrong shape rejected");
+    CHECK(!dsv41_native::unpack_modelslim_w4a8_matrix(repo, "bad_sum_ovf", N, K, w_out, s_out, b_out), "scale_bias float sum overflow rejected");
+    CHECK(!dsv41_native::unpack_modelslim_w4a8_matrix(repo, "bad_exp_ovf", N, K, w_out, s_out, b_out), "expected bias float overflow rejected");
 
     repo.close_all();
     ::unlink((dir + "/s0.safetensors").c_str());
     ::unlink((dir + "/quant_model_weights.safetensors.index.json").c_str());
     ::rmdir(dir.c_str());
 
-    std::printf("host/test_dsv41_loader: ALL 11 CHECKS PASS\n");
+    std::printf("host/test_dsv41_loader: ALL 13 CHECKS PASS\n");
     return 0;
 }

@@ -151,10 +151,12 @@ inline bool unpack_modelslim_w4a8_matrix(
             if (!std::isfinite(v)) return false;
             sum += static_cast<double>(v);
         }
-        bias_f32[static_cast<size_t>(r)] = static_cast<float>(sum);
+        float sum_f = static_cast<float>(sum);
+        if (!std::isfinite(sum_f)) return false;
+        bias_f32[static_cast<size_t>(r)] = sum_f;
     }
 
-    // Unpack row-paired signed INT4 nibbles: even row = (code << 4) >> 4, odd row = code >> 4
+    // Unpack row-paired signed INT4 nibbles: even row = low nibble, odd row = high nibble
     w_nk.resize(static_cast<size_t>(N) * static_cast<size_t>(K));
     const int32_t half_n = N / 2;
     for (int32_t hr = 0; hr < half_n; ++hr) {
@@ -171,14 +173,22 @@ inline bool unpack_modelslim_w4a8_matrix(
             sum0 += lo;
             sum1 += hi;
         }
-        // Verify ModelSlim activation compensation: bias == sum(W) * scale * 8
-        float exp0 = static_cast<float>(sum0) * scale_f32[static_cast<size_t>(2 * hr)] * 8.0f;
-        float exp1 = static_cast<float>(sum1) * scale_f32[static_cast<size_t>(2 * hr + 1)] * 8.0f;
+        // Verify ModelSlim activation compensation: bias == sum(W) * scale * 8 (reject non-finite/overflow)
+        double exp0_d = static_cast<double>(sum0) * static_cast<double>(scale_f32[static_cast<size_t>(2 * hr)]) * 8.0;
+        double exp1_d = static_cast<double>(sum1) * static_cast<double>(scale_f32[static_cast<size_t>(2 * hr + 1)]) * 8.0;
+        float exp0 = static_cast<float>(exp0_d);
+        float exp1 = static_cast<float>(exp1_d);
         float b0 = bias_f32[static_cast<size_t>(2 * hr)];
         float b1 = bias_f32[static_cast<size_t>(2 * hr + 1)];
-        float tol0 = std::max(1e-3f, 2e-3f * std::fabs(exp0));
-        float tol1 = std::max(1e-3f, 2e-3f * std::fabs(exp1));
-        if (std::fabs(b0 - exp0) > tol0 || std::fabs(b1 - exp1) > tol1) {
+        if (!std::isfinite(exp0) || !std::isfinite(exp1) || !std::isfinite(b0) || !std::isfinite(b1)) {
+            std::fprintf(stderr, "[dsv41_loader] non-finite scale_bias in %s row %d/%d\n",
+                         key.c_str(), 2 * hr, 2 * hr + 1);
+            return false;
+        }
+        double tol0 = std::max(1e-3, 2e-3 * std::fabs(exp0_d));
+        double tol1 = std::max(1e-3, 2e-3 * std::fabs(exp1_d));
+        if (!(std::fabs(static_cast<double>(b0) - exp0_d) <= tol0) ||
+            !(std::fabs(static_cast<double>(b1) - exp1_d) <= tol1)) {
             std::fprintf(stderr, "[dsv41_loader] scale_bias mismatch in %s row %d/%d: got (%g,%g) exp (%g,%g)\n",
                          key.c_str(), 2 * hr, 2 * hr + 1, b0, b1, exp0, exp1);
             return false;
