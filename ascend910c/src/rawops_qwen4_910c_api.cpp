@@ -8,6 +8,7 @@
 
 #include "aclrtlaunch_raw_910c_q4_bf16_nd_to_nz.h"
 #include "aclrtlaunch_raw_910c_q4_quant_pack_w8a8_nz.h"
+#include "aclrtlaunch_raw_910c_q4_pack_i8_nz.h"
 #include "aclrtlaunch_raw_910c_q4_embed_hc_expand.h"
 #include "aclrtlaunch_raw_910c_q4_gather_rows_bf16.h"
 #include "aclrtlaunch_raw_910c_q4_gather_rows_i32.h"
@@ -109,12 +110,21 @@ int32_t rawops_q4_bf16_nd_to_nz(const rawops_q4_nd_to_nz_desc_t* d, void* stream
 }
 
 int32_t rawops_q4_quant_pack_w8a8_nz(const rawops_q4_quant_pack_w8a8_desc_t* d, void* stream) {
-    if (!d || d->struct_size < sizeof(*d) || !d->src_bf16 || !d->dst_nz_i8 || !d->dst_sc_f32) return -1;
-    if (d->E <= 0 || d->N <= 0 || d->K <= 0 || (d->N & 255) != 0 || (d->K & 127) != 0) return -1;
+    if (!d || d->struct_size < sizeof(*d)) return -1;
+    if ((d->flags & ~RAWOPS_Q4_PACK_PREQUANT_I8) != 0u) return -1;
+    const bool prequant = (d->flags & RAWOPS_Q4_PACK_PREQUANT_I8) != 0u;
+    if (!d->src_bf16 || !d->dst_nz_i8 || (!prequant && !d->dst_sc_f32)) return -1;
+    if (d->E <= 0 || d->N <= 0 || d->K <= 0 || d->K > 4096 || (d->N & 255) != 0 || (d->K & 127) != 0) return -1;
     uint32_t bd = q4_clamp_aiv(static_cast<int64_t>(d->E) * (d->N >> 4), d->max_aiv);
-    RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_q4_quant_pack_w8a8_nz)(
-        bd, reinterpret_cast<aclrtStream>(stream),
-        mut(d->src_bf16), d->dst_nz_i8, d->dst_sc_f32, d->E, d->N, d->K));
+    if (prequant) {
+        RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_q4_pack_i8_nz)(
+            bd, reinterpret_cast<aclrtStream>(stream),
+            mut(d->src_bf16), d->dst_nz_i8, d->E, d->N, d->K));
+    } else {
+        RAWOPS_Q4_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(raw_910c_q4_quant_pack_w8a8_nz)(
+            bd, reinterpret_cast<aclrtStream>(stream),
+            mut(d->src_bf16), d->dst_nz_i8, d->dst_sc_f32, d->E, d->N, d->K));
+    }
     return 0;
 }
 

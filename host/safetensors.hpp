@@ -274,32 +274,44 @@ public:
     std::unordered_map<std::string, std::string> weight_map;
     std::unordered_map<std::string, MappedShard> shards;
     uint64_t use_clock = 0;
-    size_t max_open_shards = 3;
+    size_t max_open_shards = 32;
 
     ~SafetensorsRepo() { close_all(); }
 
     bool open(const std::string& dir) {
         model_dir = dir;
         weight_map.clear();
-        std::string idx_path = dir + "/model.safetensors.index.json";
-        JsonVal idx;
-        if (parse_json_file(idx_path, idx)) {
-            const JsonVal* wm = idx.get("weight_map");
-            if (!wm || wm->type != JsonVal::J_OBJ) return false;
-            for (const auto& kv : wm->obj) {
-                weight_map.emplace(kv.first, kv.second.str);
+        const char* idx_candidates[] = {
+            "/model.safetensors.index.json",
+            "/quant_model_weights.safetensors.index.json",
+        };
+        for (const char* cand : idx_candidates) {
+            std::string idx_path = dir + cand;
+            JsonVal idx;
+            if (parse_json_file(idx_path, idx)) {
+                const JsonVal* wm = idx.get("weight_map");
+                if (!wm || wm->type != JsonVal::J_OBJ) return false;
+                for (const auto& kv : wm->obj) {
+                    weight_map.emplace(kv.first, kv.second.str);
+                }
+                if (!weight_map.empty()) return true;
             }
-            return !weight_map.empty();
         }
-        // Fallback: single model.safetensors
-        std::string single = dir + "/model.safetensors";
-        if (::access(single.c_str(), R_OK) == 0) {
-            MappedShard* ms = get_shard("model.safetensors");
-            if (!ms) return false;
-            for (const auto& kv : ms->tensors) {
-                weight_map.emplace(kv.first, "model.safetensors");
+        // Fallback: single model.safetensors or quant_model_weights.safetensors
+        const char* single_candidates[] = {
+            "model.safetensors",
+            "quant_model_weights.safetensors",
+        };
+        for (const char* sf : single_candidates) {
+            std::string single = dir + "/" + sf;
+            if (::access(single.c_str(), R_OK) == 0) {
+                MappedShard* ms = get_shard(sf);
+                if (!ms) return false;
+                for (const auto& kv : ms->tensors) {
+                    weight_map.emplace(kv.first, sf);
+                }
+                if (!weight_map.empty()) return true;
             }
-            return !weight_map.empty();
         }
         return false;
     }
@@ -406,6 +418,29 @@ public:
         return true;
     }
 
+    std::string dtype_of(const std::string& key) {
+        const uint8_t* ptr = nullptr;
+        TensorMeta tm;
+        if (!lookup(key, ptr, tm)) return "";
+        return tm.dtype;
+    }
+
+    // Read full tensor or dim-0 slice [d0_start, d0_start + d0_count) as INT8 into dst
+    bool read_i8_slice0(const std::string& key, int64_t d0_start, int64_t d0_count,
+                        std::vector<int8_t>& dst) {
+        const uint8_t* ptr = nullptr;
+        TensorMeta tm;
+        if (!lookup(key, ptr, tm) || tm.shape.empty() || tm.dtype != "I8") return false;
+        int64_t stride0 = 1;
+        for (size_t i = 1; i < tm.shape.size(); ++i) stride0 *= tm.shape[i];
+        int64_t cnt = (d0_count < 0) ? (tm.shape[0] - d0_start) : d0_count;
+        int64_t n_elems = cnt * stride0;
+        dst.resize(static_cast<size_t>(n_elems));
+        std::memcpy(dst.data(), ptr + static_cast<size_t>(d0_start * stride0),
+                    static_cast<size_t>(n_elems));
+        return true;
+    }
+
     // Read full tensor or dim-0 slice [d0_start, d0_start + d0_count) as BF16 into dst
     bool read_bf16_slice0(const std::string& key, int64_t d0_start, int64_t d0_count,
                           std::vector<uint16_t>& dst) {
@@ -426,6 +461,27 @@ public:
         if (tm.dtype == "F32") {
             const float* fp = reinterpret_cast<const float*>(ptr) + d0_start * stride0;
             for (int64_t i = 0; i < n_elems; ++i) dst[i] = f32_to_bf16_rne(fp[i]);
+            return true;
+        }
+        if (tm.dtype == "I8" && has(key + "_scale")) {
+            std::vector<int8_t> raw_i8(static_cast<size_t>(n_elems));
+            std::memcpy(raw_i8.data(), ptr + static_cast<size_t>(d0_start * stride0),
+                        static_cast<size_t>(n_elems));
+            std::vector<float> sc, off;
+            if (!read_f32_slice0(key + "_scale", d0_start, cnt, sc) ||
+                static_cast<int64_t>(sc.size()) < cnt) return false;
+            bool has_off = has(key + "_offset") &&
+                           read_f32_slice0(key + "_offset", d0_start, cnt, off) &&
+                           static_cast<int64_t>(off.size()) >= cnt;
+            for (int64_t r = 0; r < cnt; ++r) {
+                float s = sc[static_cast<size_t>(r)];
+                float z = has_off ? off[static_cast<size_t>(r)] : 0.0f;
+                const int8_t* src_r = raw_i8.data() + static_cast<size_t>(r * stride0);
+                uint16_t* dst_r = dst.data() + static_cast<size_t>(r * stride0);
+                for (int64_t c = 0; c < stride0; ++c) {
+                    dst_r[c] = f32_to_bf16_rne((static_cast<float>(src_r[c]) - z) * s);
+                }
+            }
             return true;
         }
         std::fprintf(stderr, "[safetensors] unsupported dtype %s for %s\n",
@@ -457,6 +513,30 @@ public:
             for (int64_t r = 0; r < N; ++r) {
                 for (int64_t c = 0; c < col_count; ++c) {
                     dst[r * col_count + c] = f32_to_bf16_rne(sp[r * K + col_start + c]);
+                }
+            }
+            return true;
+        }
+        if (tm.dtype == "I8" && has(key + "_scale")) {
+            std::vector<int8_t> raw_slice(static_cast<size_t>(N * col_count));
+            const int8_t* sp = reinterpret_cast<const int8_t*>(ptr);
+            for (int64_t r = 0; r < N; ++r) {
+                std::memcpy(raw_slice.data() + r * col_count, sp + r * K + col_start,
+                            static_cast<size_t>(col_count));
+            }
+            std::vector<float> sc, off;
+            if (!read_f32_slice0(key + "_scale", 0, N, sc) ||
+                static_cast<int64_t>(sc.size()) < N) return false;
+            bool has_off = has(key + "_offset") &&
+                           read_f32_slice0(key + "_offset", 0, N, off) &&
+                           static_cast<int64_t>(off.size()) >= N;
+            for (int64_t r = 0; r < N; ++r) {
+                float s = sc[static_cast<size_t>(r)];
+                float z = has_off ? off[static_cast<size_t>(r)] : 0.0f;
+                const int8_t* sr = raw_slice.data() + static_cast<size_t>(r * col_count);
+                uint16_t* dr = dst.data() + static_cast<size_t>(r * col_count);
+                for (int64_t c = 0; c < col_count; ++c) {
+                    dr[c] = f32_to_bf16_rne((static_cast<float>(sr[c]) - z) * s);
                 }
             }
             return true;
